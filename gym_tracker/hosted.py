@@ -285,7 +285,8 @@ def main() -> None:
         not path.is_absolute()
         or resource.scheme != "https"
         or not resource.hostname
-        or resource.path != "/iron-goblin"
+        or resource.username is not None
+        or resource.path not in ("/iron-goblin", "/workshop/iron-goblin/mcp")
         or resource.query
         or resource.fragment
         or identity.scheme != "https"

@@ -12,7 +12,7 @@ from gym_tracker.service import GymService
 from gym_tracker.tracer_mcp import ACTIVE_TOOL, HISTORY_TOOL, RECORD_TOOL
 
 ORIGIN = "https://mcp.example.test"
-ENDPOINT = f"{ORIGIN}/iron-goblin"
+ENDPOINT = f"{ORIGIN}/workshop/iron-goblin/mcp"
 ISSUER = "https://issuer.example.test"
 AUTH = "http://accounts.example.test/api/internal/pilot/iron/authorize"
 
@@ -62,13 +62,14 @@ async def test_iron_hosted_workout_isolated_and_revocable(tmp_path: Path) -> Non
             httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN) as client,
         ):
             assert (await client.get("/healthz")).json() == {"status": "ready"}
-            unauthorized = await client.post("/iron-goblin")
+            unauthorized = await client.post("/workshop/iron-goblin/mcp")
             assert unauthorized.status_code == 401
             assert (
-                "oauth-protected-resource/iron-goblin" in unauthorized.headers["WWW-Authenticate"]
+                "oauth-protected-resource/workshop/iron-goblin/mcp"
+                in unauthorized.headers["WWW-Authenticate"]
             )
             client.headers["Authorization"] = "Bearer wrong-resource"
-            assert (await client.post("/iron-goblin")).status_code == 401
+            assert (await client.post("/workshop/iron-goblin/mcp")).status_code == 401
             client.headers["Authorization"] = "Bearer fixture-a"
             async with (
                 streamable_http_client(ENDPOINT, http_client=client) as (incoming, outgoing, _),
@@ -114,6 +115,6 @@ async def test_iron_hosted_workout_isolated_and_revocable(tmp_path: Path) -> Non
 
             del accounts["fixture-a"]
             client.headers["Authorization"] = "Bearer fixture-a"
-            assert (await client.post("/iron-goblin")).status_code == 403
+            assert (await client.post("/workshop/iron-goblin/mcp")).status_code == 403
     with service.database.connect() as connection:
         assert connection.execute("SELECT COUNT(*) FROM strength_audit_events").fetchone()[0] == 1
