@@ -45,3 +45,7 @@ results are still required for release.
 
 [Shared Railway stage](https://github.com/rubotpaul-assistant/iron-goblin/issues/17) ·
 [Iron staging acceptance](https://github.com/rubotpaul-assistant/iron-goblin/issues/24)
+
+The workshop deployment uses
+`https://geoffe-gallinger.com/workshop/iron-goblin/mcp` for both
+`IRON_RESOURCE_URL` and the account service's `PILOT_IRON_RESOURCE_URL`.
