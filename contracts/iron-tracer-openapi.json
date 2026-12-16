@@ -13,7 +13,7 @@
             "bearerAuth": []
           }
         ],
-        "x-required-scope": "workouts:read",
+        "x-required-scope": "workout:read",
         "responses": {
           "200": {
             "description": "Success",
@@ -112,7 +112,7 @@
             "bearerAuth": []
           }
         ],
-        "x-required-scope": "workouts:write",
+        "x-required-scope": "workout:write",
         "parameters": [
           {
             "name": "workoutId",
@@ -317,7 +317,7 @@
             "bearerAuth": []
           }
         ],
-        "x-required-scope": "workouts:read",
+        "x-required-scope": "workout:read",
         "responses": {
           "200": {
             "description": "Success",

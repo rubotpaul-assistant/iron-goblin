@@ -18,8 +18,8 @@ operator as documented in Creekmasons Auth.
 The shared ingress keeps `IRON_ENABLED=0` while services start. With the
 operator's approval, enable it only for a reachable synthetic trial once the
 Clerk resource, client and opaque token are verified. Keep Macro's flag and
-storage independent. Configure the product scopes `workouts:read` and
-`workouts:write` and approve that client only.
+storage independent. Configure the product scopes `workout:read` and
+`workout:write` and approve that client only.
 
 ## Synthetic trial
 

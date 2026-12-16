@@ -133,7 +133,7 @@ def test_incident_drill_revokes_affected_grant_without_logging_identity(
         store.redeem(invite.token, VerifiedRecipient(account, email), now=NOW)
 
     def probe(product: Product) -> None:
-        scope = "workouts:read" if product == Product.IRON else "nutrition:read"
+        scope = "workout:read" if product == Product.IRON else "nutrition:read"
         claims = VerifiedAccess(
             "fixture-issuer",
             "fixture-subject",

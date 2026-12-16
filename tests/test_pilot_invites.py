@@ -32,7 +32,7 @@ def store(tmp_path: Path) -> ProductInvites:
 def test_independent_product_grants_and_current_revocation(store: ProductInvites) -> None:
     def authenticate(client_id: str, product: Product) -> str:
         account = RECIPIENT.account
-        scope = "workouts:read" if product == Product.IRON else "nutrition:read"
+        scope = "workout:read" if product == Product.IRON else "nutrition:read"
         audience = f"https://{product}.example.test/mcp"
         issuer = "https://accounts.example.test"
         subject = "fixture-subject"

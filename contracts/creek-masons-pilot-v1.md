@@ -24,7 +24,7 @@ pilot starts with fresh accounts.
   grant, and active consent before reading domain records or replay receipts.
   A record query includes the authorized account. Missing and foreign
   records return the same public error.
-- Scope names are `workouts:read` and `workouts:write` for Iron and
+- Scope names are `workout:read` and `workout:write` for Iron and
   `nutrition:read` and `nutrition:write` for Macro. The route or tool selects
   the required scope. Read and write permissions are independent. Require the
   exact scope in both verified access and current consent.

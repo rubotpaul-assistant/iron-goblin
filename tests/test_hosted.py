@@ -42,7 +42,7 @@ async def test_iron_hosted_workout_isolated_and_revocable(tmp_path: Path) -> Non
             json={
                 "account_id": accounts[presented],
                 "time_zone": "Europe/London",
-                "scopes": ["workouts:read", "workouts:write"],
+                "scopes": ["workout:read", "workout:write"],
             },
         )
 
@@ -62,6 +62,11 @@ async def test_iron_hosted_workout_isolated_and_revocable(tmp_path: Path) -> Non
             httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN) as client,
         ):
             assert (await client.get("/healthz")).json() == {"status": "ready"}
+            # These names are what Clerk issues and the account service returns: pin them.
+            advertised = await client.get(
+                "/.well-known/oauth-protected-resource/workshop/iron-goblin/mcp"
+            )
+            assert advertised.json()["scopes_supported"] == ["workout:read", "workout:write"]
             unauthorized = await client.post("/workshop/iron-goblin/mcp")
             assert unauthorized.status_code == 401
             assert (

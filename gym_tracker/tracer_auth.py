@@ -13,8 +13,8 @@ from gym_tracker.service import PACIFIC, GymService
 
 
 class WorkoutScope(StrEnum):
-    READ = "workouts:read"
-    WRITE = "workouts:write"
+    READ = "workout:read"
+    WRITE = "workout:write"
 
 
 @dataclass(frozen=True)

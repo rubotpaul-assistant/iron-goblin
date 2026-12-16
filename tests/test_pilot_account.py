@@ -56,7 +56,7 @@ def test_shared_authorization_vectors(case: dict[str, Any]) -> None:
         fields["scopes"] = frozenset(fields["scopes"])
         access = VerifiedAccess(**fields)
     product = Product(case.get("product", "iron"))
-    scope = case.get("scope", "workouts:read")
+    scope = case.get("scope", "workout:read")
     now = datetime.fromisoformat(VECTORS["now"])
     if "error" in case:
         with pytest.raises(PilotAccessDenied, match=case["error"]):

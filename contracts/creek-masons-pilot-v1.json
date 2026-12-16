@@ -17,14 +17,14 @@
     "connection_id": "fixture-iron-connection",
     "expires_at": "2026-11-26T12:05:00Z",
     "scopes": [
-      "workouts:read",
-      "workouts:write"
+      "workout:read",
+      "workout:write"
     ]
   },
   "authorization": [
     {
       "name": "iron write",
-      "scope": "workouts:write",
+      "scope": "workout:write",
       "expected_account": "fixture-account"
     },
     {
@@ -89,14 +89,14 @@
     {
       "name": "revoked connection on replay",
       "revoked_connection": "fixture-iron-connection",
-      "scope": "workouts:write",
+      "scope": "workout:write",
       "error": "ACCESS_DENIED"
     },
     {
       "name": "missing token scope",
       "access": {
         "scopes": [
-          "workouts:write"
+          "workout:write"
         ]
       },
       "error": "INSUFFICIENT_SCOPE"
@@ -104,7 +104,7 @@
     {
       "name": "missing consent scope",
       "consent_scopes": [
-        "workouts:write"
+        "workout:write"
       ],
       "error": "INSUFFICIENT_SCOPE"
     },
@@ -199,8 +199,8 @@
       "product": "iron",
       "client_id": "fixture-client",
       "scopes": [
-        "workouts:read",
-        "workouts:write"
+        "workout:read",
+        "workout:write"
       ]
     },
     "fixture-macro-connection": {
