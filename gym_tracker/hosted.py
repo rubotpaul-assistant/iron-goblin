@@ -9,7 +9,7 @@ from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from sqlite3 import Error as SQLiteError
-from typing import Any, Literal, cast
+from typing import Annotated, Any, Literal, cast
 from urllib.parse import urlsplit
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -54,6 +54,8 @@ from gym_tracker.tracer_mcp import TracerMCP, forward_wsgi, make_tools
 
 SAMPLE_TOOL = "iron_goblin_stage_sample_workout"
 HISTORY_IMPORT_TOOL = "iron_goblin_import_history_workout"
+EQUIPMENT_TOOL = "iron_goblin_set_exercise_equipment"
+_LOAD_PATTERN = r"^[0-9]{1,6}(\.[0-9]{1,3})?$"
 
 
 class AccountDecision(BaseModel):
@@ -70,7 +72,7 @@ class ImportSetInput(_ImportModel):
     set_number: StrictInt = Field(ge=1, le=20)
     target_reps: StrictInt = Field(ge=0, le=1000)
     completed_reps: StrictInt = Field(ge=0, le=1000)
-    weight: StrictStr = Field(pattern=r"^[0-9]{1,6}(\.[0-9]{1,3})?$")
+    weight: StrictStr = Field(pattern=_LOAD_PATTERN)
     unit: Literal["lb", "kg"]
     rir: StrictInt | None = Field(default=None, ge=0, le=3)
     technical_failure: StrictBool = False
@@ -144,6 +146,19 @@ class ImportHistoryInput(_ImportModel):
             raise GymError("invalid load") from exc
 
 
+class EquipmentSetupInput(_ImportModel):
+    name: StrictStr = Field(min_length=1, max_length=100)
+    equipment_type: StrictStr = Field(min_length=1, max_length=40)
+    unit: Literal["lb", "kg"]
+    loads: list[Annotated[StrictStr, Field(pattern=_LOAD_PATTERN)]] = Field(
+        min_length=1, max_length=200
+    )
+    progression_direction: Literal["increase", "decrease"]
+    exercises: list[Annotated[StrictStr, Field(min_length=1, max_length=100)]] = Field(
+        min_length=1, max_length=20
+    )
+
+
 class DecisionError(Exception):
     def __init__(self, status: int, code: str) -> None:
         super().__init__(code)
@@ -200,6 +215,19 @@ class AuthorizedOwner:
                 time_zone=self.time_zone,
                 now=self.now(),
             )
+
+    def set_equipment(self, request: EquipmentSetupInput) -> dict[str, Any]:
+        """Give this account's exercises one list of loads that their next weights step through."""
+        self.context(None, WorkoutScope.WRITE)
+        return self.service.set_exercise_equipment(
+            request.name,
+            request.equipment_type,
+            tuple(Decimal(load) for load in request.loads),
+            tuple(request.exercises),
+            unit=request.unit,
+            progression_direction=request.progression_direction,
+            owner_id=self.owner_id,
+        )
 
 
 @dataclass(frozen=True)
@@ -294,6 +322,20 @@ def create_hosted_app(
                 ),
             )
         )
+        tools.append(
+            types.Tool(
+                name=EQUIPMENT_TOOL,
+                description="Set the loads a machine, stack or bar offers and attach it to this "
+                "account's exercises, so their next weights step through those loads. Use only "
+                "when the account holder describes their equipment. Use decrease for assisted "
+                "machines, where more weight means more help. It replaces any equipment those "
+                "exercises had, and reports each exercise's last weight and whether it is a load.",
+                inputSchema=EquipmentSetupInput.model_json_schema(),
+                annotations=types.ToolAnnotations(
+                    readOnlyHint=False, destructiveHint=False, idempotentHint=True
+                ),
+            )
+        )
 
     async def list_tools() -> list[types.Tool]:
         return tools
@@ -332,6 +374,23 @@ def create_hosted_app(
             except SQLiteError:
                 return _tool_error("UNAVAILABLE")
             return types.CallToolResult(content=[], structuredContent=imported)
+        if name == EQUIPMENT_TOOL and history_import_enabled:
+            try:
+                equipment_input = EquipmentSetupInput.model_validate(arguments)
+                equipment = await run_in_threadpool(owner.set_equipment, equipment_input)
+            except TracerAccessDenied:
+                return _tool_error("INSUFFICIENT_SCOPE")
+            except ValidationError:
+                return _tool_error("INVALID_INPUT")
+            except GymError as exc:
+                return types.CallToolResult(
+                    content=[],
+                    structuredContent={"error": {"code": "INVALID_INPUT", "detail": str(exc)}},
+                    isError=True,
+                )
+            except SQLiteError:
+                return _tool_error("UNAVAILABLE")
+            return types.CallToolResult(content=[], structuredContent=equipment)
         http = TracerHTTP(owner)
         bridge = TracerMCP(lambda forwarded: forward_wsgi(http, forwarded), openapi)
         message = {

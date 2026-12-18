@@ -66,7 +66,18 @@ writes nothing. A rerun with changed values fails with
 5. Remove the flag when the load is complete.
 
 Imported exercises have no equipment attached, so their next prescription
-repeats the last working weight until equipment is set up. The ledger keeps
+repeats the last working weight until equipment is set up. The same flag also
+makes `iron_goblin_set_exercise_equipment` available. It takes the loads a
+stack, bar or machine offers, a progression direction (`decrease` for assisted
+machines, where more weight means more help) and the account's exercises that
+use it. It replaces any equipment those exercises had, so a rerun with
+corrected loads is safe. The answer names each exercise's last recorded weight
+and whether that weight is one of the loads. Iron refuses a result logged at a
+weight the equipment lacks, so settle any weight that is not a load with the
+account holder before their next workout. Set up equipment after the workouts
+that use it are loaded, because the exercises must already be the account's.
+
+The ledger keeps
 each source workout's progression flag for support review; current
 progression rules do not read it.
 
