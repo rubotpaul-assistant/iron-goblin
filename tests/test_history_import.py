@@ -1,6 +1,7 @@
 """History import: exported workouts land once, keep their facts and drive the next workout."""
 
 import json
+from dataclasses import replace
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -258,7 +259,7 @@ def test_unknown_owner_is_refused(service: GymService) -> None:
         workout(
             exercises=(
                 HistoryExercise(
-                    "Fixture Press", PRESS, date(2026, 3, 1), (history_set(1, 9, "80"),)
+                    "Fixture Press", PRESS, date(2026, 4, 1), (history_set(1, 9, "80"),)
                 ),
             )
         ),
@@ -388,3 +389,53 @@ def test_cli_dry_run_then_apply(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
     assert json.loads(again.stdout)["already_imported"] == 2
     bad_zone = CliRunner().invoke(app, [*base, "--time-zone", "Mars/Base"])
     assert bad_zone.exit_code == 1
+
+
+def test_corrected_earlier_performed_date_is_accepted() -> None:
+    earlier = HistoryExercise("Fixture Press", PRESS, date(2026, 3, 1), (history_set(1, 9, "80"),))
+    validate_history_workout(workout(exercises=(earlier,)), NOW.date())
+
+
+def test_unit_mismatch_with_existing_exercise_is_refused(service: GymService) -> None:
+    owner_id = owner(service)
+    with service.database.connect() as connection:
+        import_history_workout(connection, owner_id, workout(), "a", time_zone=PACIFIC, now=NOW)
+    kilos = HistorySet(1, 10, 10, Decimal("40"), "kg", 1, False, "")
+    other = workout(
+        2,
+        day=date(2026, 3, 3),
+        exercises=(HistoryExercise("Fixture Press", PRESS, date(2026, 3, 3), (kilos,)),),
+    )
+    with service.database.connect() as connection, pytest.raises(GymError, match="lb"):
+        import_history_workout(connection, owner_id, other, "a", time_zone=PACIFIC, now=NOW)
+
+
+def test_offsets_are_stored_in_service_time_so_order_is_chronological(service: GymService) -> None:
+    owner_id = owner(service)
+    utc = ZoneInfo("UTC")
+    horizontal = replace(
+        workout(1, day=date(2026, 3, 2)),
+        started_at=datetime(2026, 3, 2, 18, tzinfo=utc),
+        completed_at=datetime(2026, 3, 2, 18, 30, tzinfo=utc),
+    )
+    legs = HistoryExercise("Fixture Squat", SQUAT, date(2026, 3, 2), (history_set(1, 15, "0", 3),))
+    vertical = replace(
+        workout(2, day=date(2026, 3, 2), exercises=(legs,)),
+        orientation="vertical",
+        source="manual",
+        started_at=datetime(2026, 3, 2, 11, tzinfo=PACIFIC),
+        completed_at=datetime(2026, 3, 2, 11, 30, tzinfo=PACIFIC),
+    )
+    import_history(
+        service, owner_id, [horizontal, vertical], "a", time_zone=PACIFIC, apply=True, now=NOW
+    )
+    with service.database.connect() as connection:
+        stored = connection.execute(
+            "SELECT started_at FROM workout_sessions ORDER BY started_at"
+        ).fetchall()
+    assert [row[0] for row in stored] == [
+        "2026-03-02T10:00:00-08:00",
+        "2026-03-02T11:00:00-08:00",
+    ]
+    begun = service.begin_workout(scheduled=True, owner_id=owner_id, now=NOW)
+    assert begun["orientation"] == "horizontal"

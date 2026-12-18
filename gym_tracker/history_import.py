@@ -22,7 +22,7 @@ from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 from gym_tracker.domain import Category, Orientation
-from gym_tracker.service import GymError, GymService, WorkoutRecordNotFound
+from gym_tracker.service import PACIFIC, GymError, GymService, WorkoutRecordNotFound
 
 OPERATION = "import_history_workout"
 SOURCE_LABEL = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
@@ -158,8 +158,8 @@ def _validate_exercise(
     if not exercise.name or exercise.name != exercise.name.strip() or len(exercise.name) > MAX_NAME:
         raise GymError(f"{label}: exercise names must be 1 to {MAX_NAME} trimmed characters")
     label = f"{label}, {exercise.name}"
-    if not local_date <= exercise.performed_date <= today:
-        raise GymError(f"{label}: performed date must fall between the workout date and today")
+    if exercise.performed_date > today:
+        raise GymError(f"{label}: performed date cannot be in the future")
     if not exercise.classification.equipment_type.strip():
         raise GymError(f"{label}: equipment type is required")
     if not 1 <= len(exercise.sets) <= 20:
@@ -326,8 +326,8 @@ def _insert_workout(connection: sqlite3.Connection, owner_id: int, workout: Hist
         started_at,completed_at,local_date,source,orientation,status,notes,user_id)
         VALUES(?,?,?,?,?,?,?,?)""",
         (
-            workout.started_at.isoformat(),
-            workout.completed_at.isoformat() if workout.completed_at else None,
+            workout.started_at.astimezone(PACIFIC).isoformat(),
+            workout.completed_at.astimezone(PACIFIC).isoformat() if workout.completed_at else None,
             workout.local_date.isoformat(),
             workout.source,
             workout.orientation,
@@ -344,7 +344,7 @@ def _resolve_exercise(
 ) -> tuple[int, str | None]:
     """Use the owner's or shared exercise of that name, or add it to the owner's catalog."""
     row = connection.execute(
-        """SELECT e.id,e.category,e.orientation FROM exercises e
+        """SELECT e.id,e.category,e.orientation,e.default_unit FROM exercises e
         LEFT JOIN exercise_aliases a ON a.exercise_id=e.id AND a.alias=? COLLATE NOCASE
         AND (a.owner_id IS NULL OR a.owner_id=?)
         WHERE (e.owner_id=? OR e.owner_id IS NULL)
@@ -359,6 +359,8 @@ def _resolve_exercise(
             raise GymError(
                 f"{exercise.name} is already a {row['orientation']} {row['category']} exercise"
             )
+        if row["default_unit"] != exercise.sets[0].unit:
+            raise GymError(f"{exercise.name} is recorded in {row['default_unit']}")
         return int(row["id"]), None
     name = exercise.name.title() if exercise.name == exercise.name.lower() else exercise.name
     cursor = connection.execute(
