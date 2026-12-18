@@ -121,6 +121,14 @@ CREATE TABLE IF NOT EXISTS strength_audit_events (
  outcome TEXT NOT NULL, request_id TEXT NOT NULL,
  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS strength_history_imports (
+ owner_id INTEGER NOT NULL REFERENCES users(id), source TEXT NOT NULL,
+ source_workout_id INTEGER NOT NULL, workout_id INTEGER NOT NULL REFERENCES workout_sessions(id),
+ fingerprint TEXT NOT NULL,
+ progression_eligible INTEGER NOT NULL CHECK(progression_eligible IN (0,1)),
+ imported_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ PRIMARY KEY(owner_id,source,source_workout_id), UNIQUE(workout_id)
+);
 CREATE TABLE IF NOT EXISTS user_identities (
  id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), platform TEXT NOT NULL,
  external_sender_id TEXT NOT NULL, display_hint TEXT,

@@ -43,6 +43,33 @@ transport with synthetic authorization. Full equipment onboarding, prior
 workouts, self-service edits, hosted recovery and all four real connector
 results are still required for release.
 
+## Loading earlier workouts
+
+An account holder can bring workouts exported from another Iron Goblin store
+into their hosted history. Set `IRON_HISTORY_IMPORT=1` on the Iron service to
+make `iron_goblin_import_history_workout` available. The tool needs write
+permission and writes only to the signed-in account. It takes one workout per
+call, with the export's workout ID and a short source label such as
+`openclaw-history`. A rerun with the same values returns the first result and
+writes nothing. A rerun with changed values fails with
+`HISTORY_IMPORT_CONFLICT`, so a correction goes through the normal edit path.
+
+1. Take a backup of the Iron volume before the first load.
+2. Set the flag, which redeploys the newest commit on the service's branch.
+3. Rehearse locally first with the CLI against a scratch database:
+   `gym history import export.csv --catalog catalog.json --user geoff
+   --source openclaw-history`. It is a dry run unless `--apply` is given. The
+   catalog maps each exercise name to its category, orientation and
+   equipment type, because the export does not carry them.
+4. Send each workout through the tool, then read the performed history month
+   by month and compare workout and set counts with the export.
+5. Remove the flag when the load is complete.
+
+Imported exercises have no equipment attached, so their next prescription
+repeats the last working weight until equipment is set up. The ledger keeps
+each source workout's progression flag for support review; current
+progression rules do not read it.
+
 [Shared Railway stage](https://github.com/rubotpaul-assistant/iron-goblin/issues/17) ·
 [Iron staging acceptance](https://github.com/rubotpaul-assistant/iron-goblin/issues/24)
 
