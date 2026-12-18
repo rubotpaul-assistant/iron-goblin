@@ -8,6 +8,7 @@ from mcp.client.streamable_http import streamable_http_client
 
 from gym_tracker.db import Database
 from gym_tracker.hosted import (
+    EQUIPMENT_TOOL,
     HISTORY_IMPORT_TOOL,
     SAMPLE_TOOL,
     HostedAuthorizer,
@@ -167,6 +168,16 @@ def _history_workout(notes: str = "") -> dict[str, object]:
     }
 
 
+EQUIPMENT = {
+    "name": "Fixture stack",
+    "equipment_type": "machine",
+    "unit": "lb",
+    "loads": ["95", "70", "80"],
+    "progression_direction": "increase",
+    "exercises": ["Fixture Press"],
+}
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize("enabled", [True, False])
 async def test_iron_hosted_history_import_is_flagged_scoped_and_idempotent(
@@ -210,10 +221,12 @@ async def test_iron_hosted_history_import_is_flagged_scoped_and_idempotent(
                 await session.initialize()
                 names = {tool.name for tool in (await session.list_tools()).tools}
                 assert (HISTORY_IMPORT_TOOL in names) is enabled
+                assert (EQUIPMENT_TOOL in names) is enabled
                 request = {"source": "fixture", "workout": _history_workout()}
                 first = await session.call_tool(HISTORY_IMPORT_TOOL, request)
                 if not enabled:
                     assert first.isError
+                    assert (await session.call_tool(EQUIPMENT_TOOL, EQUIPMENT)).isError
                     return
                 assert first.structuredContent["duplicate"] is False
                 again = await session.call_tool(HISTORY_IMPORT_TOOL, request)
@@ -234,6 +247,23 @@ async def test_iron_hosted_history_import_is_flagged_scoped_and_idempotent(
                     HISTORY_IMPORT_TOOL, {"source": "fixture", "workout": future}
                 )
                 assert rejected.structuredContent["error"]["code"] == "INVALID_INPUT"
+                equipment = await session.call_tool(EQUIPMENT_TOOL, EQUIPMENT)
+                assert equipment.structuredContent["exercises"] == [
+                    {
+                        "exercise": "Fixture Press",
+                        "last_weight": 80.0,
+                        "last_weight_on_equipment": True,
+                    }
+                ]
+                assert equipment.structuredContent["loads"] == [70.0, 80.0, 95.0]
+                unknown = await session.call_tool(
+                    EQUIPMENT_TOOL, EQUIPMENT | {"exercises": ["Nobody Lift"]}
+                )
+                assert unknown.structuredContent == {
+                    "error": {"code": "INVALID_INPUT", "detail": "unknown exercise: Nobody Lift"}
+                }
+                malformed = await session.call_tool(EQUIPMENT_TOOL, EQUIPMENT | {"loads": ["-5"]})
+                assert malformed.structuredContent == {"error": {"code": "INVALID_INPUT"}}
                 history = await session.call_tool(HISTORY_TOOL, {})
                 (stored,) = history.structuredContent["workouts"]
                 assert [(entry["completed_reps"], entry["rir"]) for entry in stored["sets"]] == [
@@ -249,3 +279,5 @@ async def test_iron_hosted_history_import_is_flagged_scoped_and_idempotent(
                 await session.initialize()
                 denied = await session.call_tool(HISTORY_IMPORT_TOOL, request)
                 assert denied.structuredContent == {"error": {"code": "INSUFFICIENT_SCOPE"}}
+                refused = await session.call_tool(EQUIPMENT_TOOL, EQUIPMENT)
+                assert refused.structuredContent == {"error": {"code": "INSUFFICIENT_SCOPE"}}
