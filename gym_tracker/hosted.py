@@ -5,11 +5,11 @@ import socket
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
-from decimal import Decimal
+from datetime import UTC, date, datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from sqlite3 import Error as SQLiteError
-from typing import Any, cast
+from typing import Any, Literal, cast
 from urllib.parse import urlsplit
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -20,7 +20,16 @@ from mcp import types
 from mcp.server.lowlevel import Server
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from mcp.server.transport_security import TransportSecuritySettings
-from pydantic import BaseModel, ValidationError
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictInt,
+    StrictStr,
+    ValidationError,
+)
 from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
@@ -30,18 +39,109 @@ from starlette.types import Receive, Scope, Send
 
 from gym_tracker.db import Database
 from gym_tracker.domain import Category, Orientation
+from gym_tracker.history_import import (
+    ExerciseClass,
+    HistoryExercise,
+    HistoryImportConflict,
+    HistorySet,
+    HistoryWorkout,
+    import_history_workout,
+)
 from gym_tracker.service import GymError, GymService
 from gym_tracker.tracer_auth import TracerAccessDenied, WorkoutScope
 from gym_tracker.tracer_http import TracerHTTP
 from gym_tracker.tracer_mcp import TracerMCP, forward_wsgi, make_tools
 
 SAMPLE_TOOL = "iron_goblin_stage_sample_workout"
+HISTORY_IMPORT_TOOL = "iron_goblin_import_history_workout"
 
 
 class AccountDecision(BaseModel):
     account_id: UUID
     time_zone: str
     scopes: list[WorkoutScope]
+
+
+class _ImportModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class ImportSetInput(_ImportModel):
+    set_number: StrictInt = Field(ge=1, le=20)
+    target_reps: StrictInt = Field(ge=0, le=1000)
+    completed_reps: StrictInt = Field(ge=0, le=1000)
+    weight: StrictStr = Field(pattern=r"^[0-9]{1,6}(\.[0-9]{1,3})?$")
+    unit: Literal["lb", "kg"]
+    rir: StrictInt | None = Field(default=None, ge=0, le=3)
+    technical_failure: StrictBool = False
+    notes: StrictStr = Field(default="", max_length=2000)
+
+
+class ImportExerciseInput(_ImportModel):
+    name: StrictStr = Field(min_length=1, max_length=100)
+    category: Category
+    orientation: Orientation
+    equipment_type: StrictStr = Field(min_length=1, max_length=40)
+    performed_date: date
+    sets: list[ImportSetInput] = Field(min_length=1, max_length=20)
+
+
+class ImportWorkoutInput(_ImportModel):
+    source_workout_id: StrictInt = Field(ge=1, le=2**63 - 1)
+    workout_date: date
+    orientation: Literal["horizontal", "vertical", "mixed"]
+    status: Literal["completed", "partial"]
+    source: Literal["scheduled", "manual"]
+    progression_eligible: StrictBool
+    started_at: AwareDatetime
+    completed_at: AwareDatetime | None = None
+    notes: StrictStr = Field(default="", max_length=2000)
+    exercises: list[ImportExerciseInput] = Field(min_length=1, max_length=20)
+
+
+class ImportHistoryInput(_ImportModel):
+    source: StrictStr = Field(pattern=r"^[a-z0-9][a-z0-9._-]{0,63}$")
+    workout: ImportWorkoutInput
+
+    def to_workout(self) -> HistoryWorkout:
+        given = self.workout
+        try:
+            return HistoryWorkout(
+                source_workout_id=given.source_workout_id,
+                local_date=given.workout_date,
+                orientation=given.orientation,
+                status=given.status,
+                source=given.source,
+                progression_eligible=given.progression_eligible,
+                started_at=given.started_at,
+                completed_at=given.completed_at,
+                notes=given.notes,
+                exercises=tuple(
+                    HistoryExercise(
+                        name=exercise.name,
+                        classification=ExerciseClass(
+                            exercise.category, exercise.orientation, exercise.equipment_type
+                        ),
+                        performed_date=exercise.performed_date,
+                        sets=tuple(
+                            HistorySet(
+                                entry.set_number,
+                                entry.target_reps,
+                                entry.completed_reps,
+                                Decimal(entry.weight),
+                                entry.unit,
+                                entry.rir,
+                                entry.technical_failure,
+                                entry.notes,
+                            )
+                            for entry in exercise.sets
+                        ),
+                    )
+                    for exercise in given.exercises
+                ),
+            )
+        except InvalidOperation as exc:
+            raise GymError("invalid load") from exc
 
 
 class DecisionError(Exception):
@@ -87,6 +187,19 @@ class AuthorizedOwner:
                 owner_id=self.owner_id,
             )
         return self.service.begin_workout(scheduled=True, owner_id=self.owner_id)
+
+    def import_history(self, request: ImportHistoryInput) -> dict[str, Any]:
+        """Write one earlier workout for this account. A rerun returns the first write."""
+        self.context(None, WorkoutScope.WRITE)
+        with self.service.database.connect() as connection:
+            return import_history_workout(
+                connection,
+                self.owner_id,
+                request.to_workout(),
+                request.source,
+                time_zone=self.time_zone,
+                now=self.now(),
+            )
 
 
 @dataclass(frozen=True)
@@ -145,6 +258,7 @@ def create_hosted_app(
     audience: str,
     issuer: str,
     sample_enabled: bool = False,
+    history_import_enabled: bool = False,
 ) -> Starlette:
     resource = urlsplit(audience)
     origin = f"{resource.scheme}://{resource.netloc}"
@@ -167,6 +281,20 @@ def create_hosted_app(
             )
         )
 
+    if history_import_enabled:
+        tools.append(
+            types.Tool(
+                name=HISTORY_IMPORT_TOOL,
+                description="Add one earlier workout, exported from another Iron Goblin, to this "
+                "account's history. Use only when the account holder asks to load their history. "
+                "Send each workout once with the same source; a rerun returns the first result.",
+                inputSchema=ImportHistoryInput.model_json_schema(),
+                annotations=types.ToolAnnotations(
+                    readOnlyHint=False, destructiveHint=False, idempotentHint=True
+                ),
+            )
+        )
+
     async def list_tools() -> list[types.Tool]:
         return tools
 
@@ -185,6 +313,25 @@ def create_hosted_app(
             except (SQLiteError, GymError):
                 return _tool_error("UNAVAILABLE")
             return types.CallToolResult(content=[], structuredContent=sample)
+        if name == HISTORY_IMPORT_TOOL and history_import_enabled:
+            try:
+                request_input = ImportHistoryInput.model_validate(arguments)
+                imported = await run_in_threadpool(owner.import_history, request_input)
+            except TracerAccessDenied:
+                return _tool_error("INSUFFICIENT_SCOPE")
+            except ValidationError:
+                return _tool_error("INVALID_INPUT")
+            except HistoryImportConflict:
+                return _tool_error("HISTORY_IMPORT_CONFLICT")
+            except GymError as exc:
+                return types.CallToolResult(
+                    content=[],
+                    structuredContent={"error": {"code": "INVALID_INPUT", "detail": str(exc)}},
+                    isError=True,
+                )
+            except SQLiteError:
+                return _tool_error("UNAVAILABLE")
+            return types.CallToolResult(content=[], structuredContent=imported)
         http = TracerHTTP(owner)
         bridge = TracerMCP(lambda forwarded: forward_wsgi(http, forwarded), openapi)
         message = {
@@ -313,6 +460,7 @@ def main() -> None:
             audience=audience,
             issuer=issuer,
             sample_enabled=os.environ.get("IRON_STAGING_SAMPLE") == "1",
+            history_import_enabled=os.environ.get("IRON_HISTORY_IMPORT") == "1",
         )
         host = os.environ.get("IRON_BIND_HOST", "::")
         port = int(os.environ.get("PORT", "8080"))

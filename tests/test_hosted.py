@@ -7,7 +7,12 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
 from gym_tracker.db import Database
-from gym_tracker.hosted import SAMPLE_TOOL, HostedAuthorizer, create_hosted_app
+from gym_tracker.hosted import (
+    HISTORY_IMPORT_TOOL,
+    SAMPLE_TOOL,
+    HostedAuthorizer,
+    create_hosted_app,
+)
 from gym_tracker.service import GymService
 from gym_tracker.tracer_mcp import ACTIVE_TOOL, HISTORY_TOOL, RECORD_TOOL
 
@@ -118,3 +123,129 @@ async def test_iron_hosted_workout_isolated_and_revocable(tmp_path: Path) -> Non
             assert (await client.post("/workshop/iron-goblin/mcp")).status_code == 403
     with service.database.connect() as connection:
         assert connection.execute("SELECT COUNT(*) FROM strength_audit_events").fetchone()[0] == 1
+
+
+def _history_workout(notes: str = "") -> dict[str, object]:
+    return {
+        "source_workout_id": 41,
+        "workout_date": "2026-03-02",
+        "orientation": "horizontal",
+        "status": "partial",
+        "source": "scheduled",
+        "progression_eligible": True,
+        "started_at": "2026-03-02T08:00:00-08:00",
+        "completed_at": None,
+        "notes": notes,
+        "exercises": [
+            {
+                "name": "Fixture Press",
+                "category": "push",
+                "orientation": "horizontal",
+                "equipment_type": "machine",
+                "performed_date": "2026-03-02",
+                "sets": [
+                    {
+                        "set_number": 1,
+                        "target_reps": 10,
+                        "completed_reps": 10,
+                        "weight": "80",
+                        "unit": "lb",
+                    },
+                    {
+                        "set_number": 2,
+                        "target_reps": 10,
+                        "completed_reps": 8,
+                        "weight": "80",
+                        "unit": "lb",
+                        "rir": 0,
+                        "technical_failure": True,
+                        "notes": "grip",
+                    },
+                ],
+            }
+        ],
+    }
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_iron_hosted_history_import_is_flagged_scoped_and_idempotent(
+    tmp_path: Path, enabled: bool
+) -> None:
+    scopes = {
+        "fixture-writer": ["workouts:read", "workouts:write"],
+        "fixture-reader": ["workouts:read"],
+    }
+
+    def authority(request: httpx.Request) -> httpx.Response:
+        presented = request.headers["Authorization"].removeprefix("Bearer ")
+        return httpx.Response(
+            200,
+            json={
+                "account_id": "e1983ba3-3de2-4822-ba81-a63c5ec74ec0",
+                "time_zone": "America/Los_Angeles",
+                "scopes": scopes[presented],
+            },
+        )
+
+    path = Path(__file__).resolve().parents[1] / "contracts" / "iron-tracer-openapi.json"
+    service = GymService(Database(tmp_path / "iron.sqlite3"))
+    with httpx.Client(transport=httpx.MockTransport(authority)) as upstream:
+        app = create_hosted_app(
+            HostedAuthorizer(service, AUTH, "fixture-service-key", upstream),
+            json.loads(path.read_text()),
+            audience=ENDPOINT,
+            issuer=ISSUER,
+            history_import_enabled=enabled,
+        )
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN) as client,
+        ):
+            client.headers["Authorization"] = "Bearer fixture-writer"
+            async with (
+                streamable_http_client(ENDPOINT, http_client=client) as (incoming, outgoing, _),
+                ClientSession(incoming, outgoing) as session,
+            ):
+                await session.initialize()
+                names = {tool.name for tool in (await session.list_tools()).tools}
+                assert (HISTORY_IMPORT_TOOL in names) is enabled
+                request = {"source": "fixture", "workout": _history_workout()}
+                first = await session.call_tool(HISTORY_IMPORT_TOOL, request)
+                if not enabled:
+                    assert first.isError
+                    return
+                assert first.structuredContent["duplicate"] is False
+                again = await session.call_tool(HISTORY_IMPORT_TOOL, request)
+                assert again.structuredContent["duplicate"] is True
+                assert (
+                    again.structuredContent["workout_id"] == (first.structuredContent["workout_id"])
+                )
+                changed = {"source": "fixture", "workout": _history_workout("edited")}
+                conflict = await session.call_tool(HISTORY_IMPORT_TOOL, changed)
+                assert conflict.structuredContent == {"error": {"code": "HISTORY_IMPORT_CONFLICT"}}
+                invalid = await session.call_tool(
+                    HISTORY_IMPORT_TOOL, {"source": "Fixture", "workout": _history_workout()}
+                )
+                assert invalid.structuredContent == {"error": {"code": "INVALID_INPUT"}}
+                future = _history_workout()
+                future["workout_date"] = "2999-01-01"
+                rejected = await session.call_tool(
+                    HISTORY_IMPORT_TOOL, {"source": "fixture", "workout": future}
+                )
+                assert rejected.structuredContent["error"]["code"] == "INVALID_INPUT"
+                history = await session.call_tool(HISTORY_TOOL, {})
+                (stored,) = history.structuredContent["workouts"]
+                assert [(entry["completed_reps"], entry["rir"]) for entry in stored["sets"]] == [
+                    (10, None),
+                    (8, 0),
+                ]
+
+            client.headers["Authorization"] = "Bearer fixture-reader"
+            async with (
+                streamable_http_client(ENDPOINT, http_client=client) as (incoming, outgoing, _),
+                ClientSession(incoming, outgoing) as session,
+            ):
+                await session.initialize()
+                denied = await session.call_tool(HISTORY_IMPORT_TOOL, request)
+                assert denied.structuredContent == {"error": {"code": "INSUFFICIENT_SCOPE"}}

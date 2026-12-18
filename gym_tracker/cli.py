@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import json
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from typing import Annotated, Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import typer
 
 from gym_tracker.config import Settings
 from gym_tracker.db import Database
 from gym_tracker.domain import Category, Orientation
+from gym_tracker.history_import import import_history, parse_catalog, parse_history_csv
 from gym_tracker.service import GymError, GymService
 from gym_tracker.sheets import GoogleSheetsWriter, SheetsService
 
@@ -177,6 +180,31 @@ def history_correct_date(
 ) -> None:
     """Correct the local performance date for one recorded workout."""
     _run(_service().correct_workout_date, user, workout_number, activity_date)
+
+
+@history_app.command("import")
+def history_import(
+    history_file: Annotated[Path, typer.Argument(exists=True, dir_okay=False)],
+    catalog_file: Annotated[Path, typer.Option("--catalog", exists=True, dir_okay=False)],
+    user: Annotated[str, typer.Option("--user")],
+    source: Annotated[str, typer.Option("--source")],
+    time_zone: Annotated[str, typer.Option("--time-zone")] = "America/Los_Angeles",
+    apply: Annotated[bool, typer.Option("--apply")] = False,
+) -> None:
+    """Check an exported history file, then write it with --apply. Reruns add nothing."""
+
+    def run() -> dict[str, Any]:
+        try:
+            zone = ZoneInfo(time_zone)
+        except (ZoneInfoNotFoundError, ValueError) as error:
+            raise GymError(f"unknown time zone: {time_zone}") from error
+        service = _service()
+        owner_id = service._user_id(user)
+        catalog = parse_catalog(catalog_file.read_text(encoding="utf-8"))
+        workouts = parse_history_csv(history_file.read_text(encoding="utf-8"), catalog)
+        return import_history(service, owner_id, workouts, source, time_zone=zone, apply=apply)
+
+    _run(run)
 
 
 @exercise_app.command("add")
