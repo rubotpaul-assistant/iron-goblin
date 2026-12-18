@@ -3,6 +3,8 @@
 from datetime import date
 from decimal import Decimal
 
+import pytest
+
 from gym_tracker.domain import (
     EquipmentRange,
     Orientation,
@@ -128,3 +130,50 @@ def test_domain_parsers_reject_missing_values() -> None:
         parse_weight_kg("many")
     with pytest.raises(ValueError, match="duration"):
         parse_duration_seconds("41")
+
+
+@pytest.mark.parametrize(
+    ("loads", "direction", "weight", "expected"),
+    [
+        (("100", "115"), "increase", "110", "115"),
+        (("110", "120"), "increase", "115", "110"),
+        (("110", "120"), "decrease", "115", "120"),
+        (("70", "95"), "decrease", "80", "70"),
+        (("70", "95"), "increase", "95", "95"),
+        (("70", "95"), "increase", "300", "95"),
+    ],
+)
+def test_nearest_listed_load_breaks_ties_toward_easier(
+    loads: tuple[str, ...], direction: str, weight: str, expected: str
+) -> None:
+    listed = tuple(Decimal(load) for load in loads)
+    equipment = EquipmentRange(listed[0], listed[-1], Decimal(5), listed, direction)
+    assert equipment.nearest(Decimal(weight)) == Decimal(expected)
+
+
+@pytest.mark.parametrize(
+    ("direction", "weight", "expected"),
+    [
+        ("increase", "15", "10"),
+        ("decrease", "15", "20"),
+        ("increase", "17", "20"),
+        ("increase", "5", "10"),
+        ("increase", "250", "200"),
+        ("increase", "195", "190"),
+    ],
+)
+def test_nearest_range_load_stays_on_the_grid(direction: str, weight: str, expected: str) -> None:
+    equipment = EquipmentRange(
+        Decimal(10), Decimal(200), Decimal(10), progression_direction=direction
+    )
+    assert equipment.nearest(Decimal(weight)) == Decimal(expected)
+
+
+def test_repeat_of_an_off_stack_weight_moves_to_the_nearest_load() -> None:
+    listed = tuple(Decimal(load) for load in ("110", "120"))
+    equipment = EquipmentRange(Decimal(110), Decimal(120), Decimal(10), listed)
+    missed = Performance((5, 5, 4), 0)
+    assert progression_weight(Decimal(115), missed, equipment) == (
+        Decimal(110),
+        "progression_repeat",
+    )

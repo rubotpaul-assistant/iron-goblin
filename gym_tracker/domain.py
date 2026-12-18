@@ -51,6 +51,27 @@ class EquipmentRange:
             return max(self.minimum, current - self.increment * steps)
         return min(self.maximum, current + self.increment * steps)
 
+    def nearest(self, weight: Decimal) -> Decimal:
+        """Return the closest weight this equipment offers; a tie goes to the easier one.
+
+        Easier means lighter, or more assistance when progression decreases.
+        """
+        if self.contains(weight):
+            return weight
+        if self.supported_weights:
+            candidates = self.supported_weights
+        else:
+            clamped = min(max(weight, self.minimum), self.maximum)
+            steps = (clamped - self.minimum) // self.increment
+            lower = self.minimum + steps * self.increment
+            candidates = tuple(
+                candidate
+                for candidate in (lower, lower + self.increment)
+                if candidate <= self.maximum
+            )
+        easier_first = -1 if self.progression_direction == "decrease" else 1
+        return min(candidates, key=lambda load: (abs(load - weight), easier_first * load))
+
     def contains(self, weight: Decimal) -> bool:
         """Check whether a weight is aligned to this equipment's stack."""
         if self.supported_weights:
@@ -78,14 +99,17 @@ class Performance:
 def progression_weight(
     current: Decimal, performance: Performance, equipment: EquipmentRange
 ) -> tuple[Decimal, str]:
-    """Calculate the next supported working weight and reason code."""
+    """Calculate the next supported working weight and reason code.
+
+    A repeat of a weight the equipment does not offer moves to its nearest load.
+    """
     if performance.unsafe or performance.technical_failure or performance.total_reps < 15:
-        return current, "progression_repeat"
+        return equipment.nearest(current), "progression_repeat"
     if performance.reps == (5, 5, 5) and (performance.final_rir or 0) >= 3:
         return equipment.next_weight(current, 2), "progression_aggressive_increase"
     if performance.reps == (5, 5, 5) and (performance.final_rir or 0) >= 1:
         return equipment.next_weight(current), "progression_increase"
-    return current, "progression_repeat"
+    return equipment.nearest(current), "progression_repeat"
 
 
 def age_on_date(birth_date: date, requested_date: date) -> int:
