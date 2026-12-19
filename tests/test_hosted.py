@@ -11,6 +11,7 @@ from gym_tracker.hosted import (
     EQUIPMENT_TOOL,
     HISTORY_IMPORT_TOOL,
     SAMPLE_TOOL,
+    WEIGHT_CORRECTION_TOOL,
     HostedAuthorizer,
     create_hosted_app,
 )
@@ -222,11 +223,15 @@ async def test_iron_hosted_history_import_is_flagged_scoped_and_idempotent(
                 names = {tool.name for tool in (await session.list_tools()).tools}
                 assert (HISTORY_IMPORT_TOOL in names) is enabled
                 assert (EQUIPMENT_TOOL in names) is enabled
+                assert (WEIGHT_CORRECTION_TOOL in names) is enabled
                 request = {"source": "fixture", "workout": _history_workout()}
                 first = await session.call_tool(HISTORY_IMPORT_TOOL, request)
                 if not enabled:
                     assert first.isError
                     assert (await session.call_tool(EQUIPMENT_TOOL, EQUIPMENT)).isError
+                    stray = {"workout_id": 1, "prescription_id": 1, "expected_revision": 0}
+                    stray["sets"] = [{"set_number": 1, "weight": "85"}]
+                    assert (await session.call_tool(WEIGHT_CORRECTION_TOOL, stray)).isError
                     return
                 assert first.structuredContent["duplicate"] is False
                 again = await session.call_tool(HISTORY_IMPORT_TOOL, request)
@@ -264,6 +269,51 @@ async def test_iron_hosted_history_import_is_flagged_scoped_and_idempotent(
                 }
                 malformed = await session.call_tool(EQUIPMENT_TOOL, EQUIPMENT | {"loads": ["-5"]})
                 assert malformed.structuredContent == {"error": {"code": "INVALID_INPUT"}}
+                listed = await session.call_tool(HISTORY_TOOL, {})
+                (loaded,) = listed.structuredContent["workouts"]
+                correction = {
+                    "workout_id": loaded["workout_id"],
+                    "prescription_id": loaded["sets"][0]["prescription_id"],
+                    "expected_revision": loaded["sets"][0]["result_revision"],
+                    "sets": [{"set_number": 2, "weight": "95"}],
+                }
+                corrected = await session.call_tool(WEIGHT_CORRECTION_TOOL, correction)
+                assert [entry["weight"] for entry in corrected.structuredContent["sets"]] == [
+                    80.0,
+                    95.0,
+                ]
+                stale = await session.call_tool(WEIGHT_CORRECTION_TOOL, correction)
+                assert stale.structuredContent == {"error": {"code": "WORKOUT_STATE_CONFLICT"}}
+                absent = await session.call_tool(
+                    WEIGHT_CORRECTION_TOOL, correction | {"prescription_id": 999}
+                )
+                assert absent.structuredContent == {
+                    "error": {"code": "WORKOUT_OR_PRESCRIPTION_NOT_FOUND"}
+                }
+                off_stack = await session.call_tool(
+                    WEIGHT_CORRECTION_TOOL,
+                    correction
+                    | {
+                        "expected_revision": corrected.structuredContent["result_revision"],
+                        "sets": [{"set_number": 1, "weight": "85"}],
+                    },
+                )
+                assert off_stack.structuredContent["error"] == {
+                    "code": "INVALID_INPUT",
+                    "detail": "weight is not supported by the required equipment",
+                }
+                malformed = await session.call_tool(
+                    WEIGHT_CORRECTION_TOOL, correction | {"sets": []}
+                )
+                assert malformed.structuredContent == {"error": {"code": "INVALID_INPUT"}}
+                await session.call_tool(
+                    WEIGHT_CORRECTION_TOOL,
+                    correction
+                    | {
+                        "expected_revision": corrected.structuredContent["result_revision"],
+                        "sets": [{"set_number": 2, "weight": "80"}],
+                    },
+                )
                 history = await session.call_tool(HISTORY_TOOL, {})
                 (stored,) = history.structuredContent["workouts"]
                 assert [(entry["completed_reps"], entry["rir"]) for entry in stored["sets"]] == [
@@ -281,3 +331,5 @@ async def test_iron_hosted_history_import_is_flagged_scoped_and_idempotent(
                 assert denied.structuredContent == {"error": {"code": "INSUFFICIENT_SCOPE"}}
                 refused = await session.call_tool(EQUIPMENT_TOOL, EQUIPMENT)
                 assert refused.structuredContent == {"error": {"code": "INSUFFICIENT_SCOPE"}}
+                blocked = await session.call_tool(WEIGHT_CORRECTION_TOOL, correction)
+                assert blocked.structuredContent == {"error": {"code": "INSUFFICIENT_SCOPE"}}

@@ -77,6 +77,13 @@ weight the equipment lacks, so settle any weight that is not a load with the
 account holder before their next workout. Set up equipment after the workouts
 that use it are loaded, because the exercises must already be the account's.
 
+The flag also makes `iron_goblin_correct_set_weights` available, for fixing a
+typo in a logged weight. It takes one result's workout and prescription IDs
+and its result revision, all from performed history, plus the set numbers and
+their corrected weights. Reps and unit stay as they are. A stale revision
+fails with `WORKOUT_STATE_CONFLICT`, and a weight the exercise's required
+equipment lacks is refused, as it is when a result is recorded.
+
 The ledger keeps
 each source workout's progression flag for support review; current
 progression rules do not read it.

@@ -47,7 +47,13 @@ from gym_tracker.history_import import (
     HistoryWorkout,
     import_history_workout,
 )
-from gym_tracker.service import GymError, GymService
+from gym_tracker.service import (
+    GymError,
+    GymService,
+    StrengthWeightCorrection,
+    WorkoutRecordNotFound,
+    WorkoutStateConflict,
+)
 from gym_tracker.tracer_auth import TracerAccessDenied, WorkoutScope
 from gym_tracker.tracer_http import TracerHTTP
 from gym_tracker.tracer_mcp import TracerMCP, forward_wsgi, make_tools
@@ -55,6 +61,7 @@ from gym_tracker.tracer_mcp import TracerMCP, forward_wsgi, make_tools
 SAMPLE_TOOL = "iron_goblin_stage_sample_workout"
 HISTORY_IMPORT_TOOL = "iron_goblin_import_history_workout"
 EQUIPMENT_TOOL = "iron_goblin_set_exercise_equipment"
+WEIGHT_CORRECTION_TOOL = "iron_goblin_correct_set_weights"
 _LOAD_PATTERN = r"^[0-9]{1,6}(\.[0-9]{1,3})?$"
 
 
@@ -159,6 +166,26 @@ class EquipmentSetupInput(_ImportModel):
     )
 
 
+class SetWeightInput(_ImportModel):
+    set_number: StrictInt = Field(ge=1, le=20)
+    weight: StrictStr = Field(pattern=_LOAD_PATTERN)
+
+
+class WeightCorrectionInput(_ImportModel):
+    workout_id: StrictInt = Field(ge=1, le=2**63 - 1)
+    prescription_id: StrictInt = Field(ge=1, le=2**63 - 1)
+    expected_revision: StrictInt = Field(ge=0, le=2**63 - 1)
+    sets: list[SetWeightInput] = Field(min_length=1, max_length=20)
+
+    def to_correction(self) -> StrengthWeightCorrection:
+        return StrengthWeightCorrection(
+            self.workout_id,
+            self.prescription_id,
+            self.expected_revision,
+            tuple((entry.set_number, Decimal(entry.weight)) for entry in self.sets),
+        )
+
+
 class DecisionError(Exception):
     def __init__(self, status: int, code: str) -> None:
         super().__init__(code)
@@ -228,6 +255,11 @@ class AuthorizedOwner:
             progression_direction=request.progression_direction,
             owner_id=self.owner_id,
         )
+
+    def correct_weights(self, request: WeightCorrectionInput) -> dict[str, Any]:
+        """Fix logged weights in one of this account's recorded results."""
+        self.context(None, WorkoutScope.WRITE)
+        return self.service.correct_performed_set_weights(self.owner_id, request.to_correction())
 
 
 @dataclass(frozen=True)
@@ -336,6 +368,17 @@ def create_hosted_app(
                 ),
             )
         )
+        tools.append(
+            types.Tool(
+                name=WEIGHT_CORRECTION_TOOL,
+                description="Fix the logged weight of sets in one of this account's recorded "
+                "results, such as a typo in loaded history. Use only when the account holder "
+                "asks for that correction. Take the workout, prescription and result revision "
+                "from performed history; reps and unit stay as they are.",
+                inputSchema=WeightCorrectionInput.model_json_schema(),
+                annotations=types.ToolAnnotations(readOnlyHint=False, destructiveHint=False),
+            )
+        )
 
     async def list_tools() -> list[types.Tool]:
         return tools
@@ -391,6 +434,27 @@ def create_hosted_app(
             except SQLiteError:
                 return _tool_error("UNAVAILABLE")
             return types.CallToolResult(content=[], structuredContent=equipment)
+        if name == WEIGHT_CORRECTION_TOOL and history_import_enabled:
+            try:
+                correction = WeightCorrectionInput.model_validate(arguments)
+                corrected = await run_in_threadpool(owner.correct_weights, correction)
+            except TracerAccessDenied:
+                return _tool_error("INSUFFICIENT_SCOPE")
+            except ValidationError:
+                return _tool_error("INVALID_INPUT")
+            except WorkoutRecordNotFound:
+                return _tool_error("WORKOUT_OR_PRESCRIPTION_NOT_FOUND")
+            except WorkoutStateConflict:
+                return _tool_error("WORKOUT_STATE_CONFLICT")
+            except GymError as exc:
+                return types.CallToolResult(
+                    content=[],
+                    structuredContent={"error": {"code": "INVALID_INPUT", "detail": str(exc)}},
+                    isError=True,
+                )
+            except SQLiteError:
+                return _tool_error("UNAVAILABLE")
+            return types.CallToolResult(content=[], structuredContent=corrected)
         http = TracerHTTP(owner)
         bridge = TracerMCP(lambda forwarded: forward_wsgi(http, forwarded), openapi)
         message = {
