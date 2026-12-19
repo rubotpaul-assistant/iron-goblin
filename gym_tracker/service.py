@@ -110,6 +110,14 @@ class StrengthDateCorrection:
 
 
 @dataclass(frozen=True)
+class StrengthWeightCorrection:
+    workout_id: int
+    prescription_id: int
+    expected_revision: int
+    weights: tuple[tuple[int, Decimal], ...]
+
+
+@dataclass(frozen=True)
 class PerformedExercise:
     workout_id: int
     prescription_id: int
@@ -1398,6 +1406,65 @@ class GymService:
             "prescription_id": correction.prescription_id,
             "performed_local_date": local_date,
             "result_revision": correction.expected_revision + 1,
+        }
+
+    def correct_performed_set_weights(
+        self, owner_id: int, correction: StrengthWeightCorrection
+    ) -> dict[str, Any]:
+        """Change the logged weight of some sets in one owned result, keeping reps and unit.
+
+        The result must still be at the revision the caller read, each set must exist, and
+        a weight must be one the exercise's required equipment offers.
+        """
+        set_numbers = [set_number for set_number, _ in correction.weights]
+        if not set_numbers or len(set(set_numbers)) != len(set_numbers):
+            raise GymError("name each set once")
+        if any(not weight.is_finite() or weight < 0 for _, weight in correction.weights):
+            raise GymError("a weight must be zero or more")
+        with self.database.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = self._owned_performed_exercise(
+                connection, owner_id, correction.workout_id, correction.prescription_id
+            )
+            if row["result_revision"] != correction.expected_revision:
+                raise WorkoutStateConflict("workout result has changed")
+            recorded = {
+                int(entry["set_number"]): str(entry["unit"])
+                for entry in connection.execute(
+                    "SELECT set_number,unit FROM sets WHERE workout_exercise_id=?",
+                    (correction.prescription_id,),
+                )
+            }
+            missing = sorted(set(set_numbers) - recorded.keys())
+            if missing:
+                raise GymError(f"no recorded set {missing[0]}")
+            equipment = self._equipment_for_exercise(connection, int(row["exercise_id"]))
+            for _, weight in correction.weights:
+                if equipment and not equipment.contains(weight):
+                    raise GymError("weight is not supported by the required equipment")
+            connection.executemany(
+                "UPDATE sets SET weight=? WHERE workout_exercise_id=? AND set_number=?",
+                (
+                    (float(weight), correction.prescription_id, set_number)
+                    for set_number, weight in correction.weights
+                ),
+            )
+            connection.execute(
+                "UPDATE workout_exercises SET result_revision=result_revision+1 WHERE id=?",
+                (correction.prescription_id,),
+            )
+            connection.execute("UPDATE sync_state SET pending=1 WHERE singleton=1")
+            sets = connection.execute(
+                """SELECT set_number,weight,unit FROM sets WHERE workout_exercise_id=?
+                ORDER BY set_number""",
+                (correction.prescription_id,),
+            ).fetchall()
+        return {
+            "ok": True,
+            "workout_id": correction.workout_id,
+            "prescription_id": correction.prescription_id,
+            "result_revision": correction.expected_revision + 1,
+            "sets": [dict(entry) for entry in sets],
         }
 
     def correct_performed_workout_date(
