@@ -52,6 +52,10 @@ EXPORT_QUERIES = {
         SELECT platform,external_sender_id,display_hint,created_at
         FROM user_identities WHERE user_id=? ORDER BY id
     """,
+    "history_imports": """
+        SELECT source,source_workout_id,workout_id,progression_eligible,imported_at
+        FROM strength_history_imports WHERE owner_id=? ORDER BY source,source_workout_id
+    """,
     "audit": """
         SELECT operation,workout_id,prescription_id,outcome,created_at
         FROM strength_audit_events WHERE actor_id=? ORDER BY id

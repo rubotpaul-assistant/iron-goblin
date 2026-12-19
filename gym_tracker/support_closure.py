@@ -28,6 +28,7 @@ COUNT_QUERIES = {
     "profile": "SELECT COUNT(*) FROM metabolic_profiles WHERE user_id=?",
     "identities": "SELECT COUNT(*) FROM user_identities WHERE user_id=?",
     "replay": "SELECT COUNT(*) FROM strength_replay_receipts WHERE owner_id=?",
+    "history_imports": "SELECT COUNT(*) FROM strength_history_imports WHERE owner_id=?",
     "audit": "SELECT COUNT(*) FROM strength_audit_events WHERE actor_id=?",
 }
 DELETE_QUERIES = (
@@ -36,6 +37,7 @@ DELETE_QUERIES = (
         ON ws.id=wx.workout_session_id WHERE ws.user_id=?)""",
     """DELETE FROM workout_exercises WHERE workout_session_id IN (
         SELECT id FROM workout_sessions WHERE user_id=?)""",
+    "DELETE FROM strength_history_imports WHERE owner_id=?",
     "DELETE FROM workout_sessions WHERE user_id=?",
     "DELETE FROM cardio_sessions WHERE user_id=?",
     "DELETE FROM metabolic_profiles WHERE user_id=?",

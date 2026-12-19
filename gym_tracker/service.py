@@ -6,6 +6,7 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
+from itertools import pairwise
 from math import isfinite
 from typing import Any, cast
 from zoneinfo import ZoneInfo
@@ -109,6 +110,14 @@ class StrengthDateCorrection:
 
 
 @dataclass(frozen=True)
+class StrengthWeightCorrection:
+    workout_id: int
+    prescription_id: int
+    expected_revision: int
+    weights: tuple[tuple[int, Decimal], ...]
+
+
+@dataclass(frozen=True)
 class PerformedExercise:
     workout_id: int
     prescription_id: int
@@ -154,30 +163,15 @@ class GymService:
         if maximum < minimum or not equipment_range.contains(minimum):
             raise GymError("invalid equipment weight range")
         with self.database.connect() as connection:
-            row = connection.execute(
-                """INSERT INTO equipment(
-                name,equipment_type,min_weight,max_weight,increment,unit,progression_direction,
-                owner_id)
-                VALUES(?,?,?,?,?,?,?,?) ON CONFLICT DO UPDATE SET
-                equipment_type=excluded.equipment_type,min_weight=excluded.min_weight,
-                max_weight=excluded.max_weight,increment=excluded.increment,unit=excluded.unit,
-                progression_direction=excluded.progression_direction,available=1 RETURNING id""",
-                (
-                    name,
-                    equipment_type,
-                    float(minimum),
-                    float(maximum),
-                    float(increment),
-                    unit,
-                    progression_direction,
-                    owner_id,
-                ),
-            ).fetchone()
-            equipment_id = int(row["id"])
-            connection.execute("DELETE FROM equipment_loads WHERE equipment_id=?", (equipment_id,))
-            connection.executemany(
-                "INSERT INTO equipment_loads(equipment_id,weight) VALUES(?,?)",
-                ((equipment_id, float(weight)) for weight in normalized_loads),
+            self._upsert_equipment(
+                connection,
+                name,
+                equipment_type,
+                (minimum, maximum, increment),
+                unit,
+                normalized_loads,
+                progression_direction,
+                owner_id,
             )
         return {"ok": True, "equipment": name, "available": True}
 
@@ -482,6 +476,133 @@ class GymService:
         if row is None:
             raise GymError(f"unknown equipment: {name}")
         return cast("sqlite3.Row", row)
+
+    @staticmethod
+    def _upsert_equipment(
+        connection: sqlite3.Connection,
+        name: str,
+        equipment_type: str,
+        weight_range: tuple[Decimal, Decimal, Decimal],
+        unit: str,
+        loads: tuple[Decimal, ...],
+        progression_direction: str,
+        owner_id: int | None,
+    ) -> int:
+        minimum, maximum, increment = weight_range
+        row = connection.execute(
+            """INSERT INTO equipment(
+            name,equipment_type,min_weight,max_weight,increment,unit,progression_direction,
+            owner_id)
+            VALUES(?,?,?,?,?,?,?,?) ON CONFLICT DO UPDATE SET
+            equipment_type=excluded.equipment_type,min_weight=excluded.min_weight,
+            max_weight=excluded.max_weight,increment=excluded.increment,unit=excluded.unit,
+            progression_direction=excluded.progression_direction,available=1 RETURNING id""",
+            (
+                name,
+                equipment_type,
+                float(minimum),
+                float(maximum),
+                float(increment),
+                unit,
+                progression_direction,
+                owner_id,
+            ),
+        ).fetchone()
+        equipment_id = int(row["id"])
+        connection.execute("DELETE FROM equipment_loads WHERE equipment_id=?", (equipment_id,))
+        connection.executemany(
+            "INSERT INTO equipment_loads(equipment_id,weight) VALUES(?,?)",
+            ((equipment_id, float(weight)) for weight in loads),
+        )
+        return equipment_id
+
+    def set_exercise_equipment(
+        self,
+        name: str,
+        equipment_type: str,
+        loads: tuple[Decimal, ...],
+        exercises: tuple[str, ...],
+        *,
+        unit: str,
+        progression_direction: str,
+        owner_id: int,
+    ) -> dict[str, Any]:
+        """Make one load list the only required equipment for the owner's exercises.
+
+        Each exercise must belong to the owner and be recorded in the same unit. The answer
+        names each exercise's most recent recorded weight and whether that weight is one of
+        the loads, because Iron rejects results recorded at a weight the equipment lacks.
+        """
+        if not loads or any(not weight.is_finite() or weight < 0 for weight in loads):
+            raise GymError("equipment needs at least one load of zero or more")
+        normalized = tuple(sorted(set(loads)))
+        if unit not in {"lb", "kg"}:
+            raise GymError("unit must be lb or kg")
+        if progression_direction not in {"increase", "decrease"}:
+            raise GymError("progression direction must be increase or decrease")
+        if not exercises or len({exercise.casefold() for exercise in exercises}) != len(exercises):
+            raise GymError("name each exercise once")
+        gaps = [upper - lower for lower, upper in pairwise(normalized)]
+        increment = min(gaps) if gaps else Decimal(1)
+        with self.database.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            exercise_rows = []
+            for exercise in exercises:
+                exercise_id = self._exercise_id(connection, exercise, owner_id, allow_shared=False)
+                row = connection.execute(
+                    "SELECT id,canonical_name,default_unit FROM exercises WHERE id=?",
+                    (exercise_id,),
+                ).fetchone()
+                if row["default_unit"] != unit:
+                    raise GymError(f"{row['canonical_name']} is recorded in {row['default_unit']}")
+                exercise_rows.append(row)
+            equipment_id = self._upsert_equipment(
+                connection,
+                name,
+                equipment_type,
+                (normalized[0], normalized[-1], increment),
+                unit,
+                normalized,
+                progression_direction,
+                owner_id,
+            )
+            assigned = []
+            for row in exercise_rows:
+                connection.execute(
+                    "DELETE FROM exercise_equipment WHERE exercise_id=? AND equipment_id<>?",
+                    (row["id"], equipment_id),
+                )
+                connection.execute(
+                    """INSERT INTO exercise_equipment(exercise_id,equipment_id) VALUES(?,?)
+                    ON CONFLICT(exercise_id,equipment_id) DO UPDATE SET required=1""",
+                    (row["id"], equipment_id),
+                )
+                latest = connection.execute(
+                    """SELECT s.weight FROM sets s
+                    JOIN workout_exercises wx ON wx.id=s.workout_exercise_id
+                    JOIN workout_sessions ws ON ws.id=wx.workout_session_id
+                    WHERE wx.exercise_id=? AND ws.user_id=? AND ws.deleted_at IS NULL
+                    ORDER BY ws.started_at DESC,ws.id DESC,s.set_number DESC LIMIT 1""",
+                    (row["id"], owner_id),
+                ).fetchone()
+                last_weight = None if latest is None else Decimal(str(latest["weight"]))
+                assigned.append(
+                    {
+                        "exercise": row["canonical_name"],
+                        "last_weight": None if last_weight is None else float(last_weight),
+                        "last_weight_on_equipment": None
+                        if last_weight is None
+                        else last_weight in normalized,
+                    }
+                )
+        return {
+            "ok": True,
+            "equipment": name,
+            "unit": unit,
+            "loads": [float(weight) for weight in normalized],
+            "progression_direction": progression_direction,
+            "exercises": assigned,
+        }
 
     def assign_equipment(
         self, exercise: str, equipment: str, *, owner_id: int | None = None
@@ -1285,6 +1406,65 @@ class GymService:
             "prescription_id": correction.prescription_id,
             "performed_local_date": local_date,
             "result_revision": correction.expected_revision + 1,
+        }
+
+    def correct_performed_set_weights(
+        self, owner_id: int, correction: StrengthWeightCorrection
+    ) -> dict[str, Any]:
+        """Change the logged weight of some sets in one owned result, keeping reps and unit.
+
+        The result must still be at the revision the caller read, each set must exist, and
+        a weight must be one the exercise's required equipment offers.
+        """
+        set_numbers = [set_number for set_number, _ in correction.weights]
+        if not set_numbers or len(set(set_numbers)) != len(set_numbers):
+            raise GymError("name each set once")
+        if any(not weight.is_finite() or weight < 0 for _, weight in correction.weights):
+            raise GymError("a weight must be zero or more")
+        with self.database.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = self._owned_performed_exercise(
+                connection, owner_id, correction.workout_id, correction.prescription_id
+            )
+            if row["result_revision"] != correction.expected_revision:
+                raise WorkoutStateConflict("workout result has changed")
+            recorded = {
+                int(entry["set_number"]): str(entry["unit"])
+                for entry in connection.execute(
+                    "SELECT set_number,unit FROM sets WHERE workout_exercise_id=?",
+                    (correction.prescription_id,),
+                )
+            }
+            missing = sorted(set(set_numbers) - recorded.keys())
+            if missing:
+                raise GymError(f"no recorded set {missing[0]}")
+            equipment = self._equipment_for_exercise(connection, int(row["exercise_id"]))
+            for _, weight in correction.weights:
+                if equipment and not equipment.contains(weight):
+                    raise GymError("weight is not supported by the required equipment")
+            connection.executemany(
+                "UPDATE sets SET weight=? WHERE workout_exercise_id=? AND set_number=?",
+                (
+                    (float(weight), correction.prescription_id, set_number)
+                    for set_number, weight in correction.weights
+                ),
+            )
+            connection.execute(
+                "UPDATE workout_exercises SET result_revision=result_revision+1 WHERE id=?",
+                (correction.prescription_id,),
+            )
+            connection.execute("UPDATE sync_state SET pending=1 WHERE singleton=1")
+            sets = connection.execute(
+                """SELECT set_number,weight,unit FROM sets WHERE workout_exercise_id=?
+                ORDER BY set_number""",
+                (correction.prescription_id,),
+            ).fetchall()
+        return {
+            "ok": True,
+            "workout_id": correction.workout_id,
+            "prescription_id": correction.prescription_id,
+            "result_revision": correction.expected_revision + 1,
+            "sets": [dict(entry) for entry in sets],
         }
 
     def correct_performed_workout_date(

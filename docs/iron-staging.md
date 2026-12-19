@@ -1,0 +1,96 @@
+# Iron Goblin staging
+
+The hosted MCP adapter resolves the verified Creekmasons account on every request
+and uses its own Iron owner, exact tool scope and time zone. It reuses the
+canonical workout tracer for recording, idempotent replay and performed history.
+Sheets is outside the deployed process.
+
+## Railway configuration
+
+Attach a fresh persistent volume to the private `iron` service. Run one replica.
+Set `IRON_DATABASE_PATH=/data/iron.sqlite3`, `PORT=8080`, `CLERK_ISSUER` to the
+Development issuer and `IRON_RESOURCE_URL` to the exact staging HTTPS endpoint
+ending in `/iron-goblin`. Set `CREEKMASONS_PRIVATE_ORIGIN` to the auth service's
+private origin and reference only `CREEKMASONS_IRON_SERVICE_KEY` from that service.
+Set the auth service's corresponding Iron resource, approved client ID and
+operator as documented in Creekmasons Auth.
+
+The shared ingress keeps `IRON_ENABLED=0` while services start. With the
+operator's approval, enable it only for a reachable synthetic trial once the
+Clerk resource, client and opaque token are verified. Keep Macro's flag and
+storage independent. Configure the product scopes `workouts:read` and
+`workouts:write` and approve that client only.
+
+## Synthetic trial
+
+Set `IRON_STAGING_SAMPLE=1` on the staging Iron service to make the sample
+workout tool available. The tool requires write permission and explicit
+confirmation. It creates sample equipment and an exercise only in the
+authorized owner's private catalog. Use a fresh trial account.
+
+1. Redeem an Iron invite and confirm your time zone in Creekmasons Auth.
+2. Connect from the isolated OpenClaw profile and authorize the Iron resource.
+3. Ask to prepare a synthetic workout, confirm it, and read the prescription.
+   Log three sample sets with a final-set RIR and retry using the same key.
+   Confirm one result and one audit event.
+4. From a second invited account, check empty performed history and attempt
+   the same record ID. Confirm it gives the public missing-record response.
+5. Revoke the first user's Iron invite and check that reads, writes and replays
+   fail. A separately granted Macro account can continue to use Macro.
+
+Run `uv run pytest -q --no-cov tests/test_hosted.py` to exercise the hosted
+transport with synthetic authorization. Full equipment onboarding, prior
+workouts, self-service edits, hosted recovery and all four real connector
+results are still required for release.
+
+## Loading earlier workouts
+
+An account holder can bring workouts exported from another Iron Goblin store
+into their hosted history. Set `IRON_HISTORY_IMPORT=1` on the Iron service to
+make `iron_goblin_import_history_workout` available. The tool needs write
+permission and writes only to the signed-in account. It takes one workout per
+call, with the export's workout ID and a short source label such as
+`openclaw-history`. A rerun with the same values returns the first result and
+writes nothing. A rerun with changed values fails with
+`HISTORY_IMPORT_CONFLICT`, so a correction goes through the normal edit path.
+
+1. Take a backup of the Iron volume before the first load.
+2. Set the flag, which redeploys the newest commit on the service's branch.
+3. Rehearse locally first with the CLI against a scratch database:
+   `gym history import export.csv --catalog catalog.json --user geoff
+   --source openclaw-history`. It is a dry run unless `--apply` is given. The
+   catalog maps each exercise name to its category, orientation and
+   equipment type, because the export does not carry them.
+4. Send each workout through the tool, then read the performed history month
+   by month and compare workout and set counts with the export.
+5. Remove the flag when the load is complete.
+
+Imported exercises have no equipment attached, so their next prescription
+repeats the last working weight until equipment is set up. The same flag also
+makes `iron_goblin_set_exercise_equipment` available. It takes the loads a
+stack, bar or machine offers, a progression direction (`decrease` for assisted
+machines, where more weight means more help) and the account's exercises that
+use it. It replaces any equipment those exercises had, so a rerun with
+corrected loads is safe. The answer names each exercise's last recorded weight
+and whether that weight is one of the loads. Iron refuses a result logged at a
+weight the equipment lacks, so settle any weight that is not a load with the
+account holder before their next workout. Set up equipment after the workouts
+that use it are loaded, because the exercises must already be the account's.
+
+The flag also makes `iron_goblin_correct_set_weights` available, for fixing a
+typo in a logged weight. It takes one result's workout and prescription IDs
+and its result revision, all from performed history, plus the set numbers and
+their corrected weights. Reps and unit stay as they are. A stale revision
+fails with `WORKOUT_STATE_CONFLICT`, and a weight the exercise's required
+equipment lacks is refused, as it is when a result is recorded.
+
+The ledger keeps
+each source workout's progression flag for support review; current
+progression rules do not read it.
+
+[Shared Railway stage](https://github.com/rubotpaul-assistant/iron-goblin/issues/17) ·
+[Iron staging acceptance](https://github.com/rubotpaul-assistant/iron-goblin/issues/24)
+
+The workshop deployment uses
+`https://geoffe-gallinger.com/workshop/iron-goblin/mcp` for both
+`IRON_RESOURCE_URL` and the account service's `PILOT_IRON_RESOURCE_URL`.
