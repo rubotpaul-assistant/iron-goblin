@@ -1,5 +1,6 @@
 # Railway deploys codex/iron-pilot-staging, not main, so updates go to both branches.
 # Dependabot security updates only ever target main. Carry those fixes over by hand.
+# Major versions are skipped here. Security updates still come through at any size.
 version: 2
 updates:
   - package-ecosystem: uv
@@ -10,6 +11,9 @@ updates:
     groups:
       minor-and-patch:
         update-types: [minor, patch]
+    ignore:
+      - dependency-name: "*"
+        update-types: [version-update:semver-major]
   - package-ecosystem: uv
     directory: /
     target-branch: codex/iron-pilot-staging
@@ -19,6 +23,9 @@ updates:
     groups:
       minor-and-patch:
         update-types: [minor, patch]
+    ignore:
+      - dependency-name: "*"
+        update-types: [version-update:semver-major]
   - package-ecosystem: docker
     directory: /
     target-branch: codex/iron-pilot-staging
@@ -28,6 +35,9 @@ updates:
     groups:
       minor-and-patch:
         update-types: [minor, patch]
+    ignore:
+      - dependency-name: "*"
+        update-types: [version-update:semver-major]
   - package-ecosystem: github-actions
     directory: /
     schedule:
@@ -36,6 +46,9 @@ updates:
     groups:
       minor-and-patch:
         update-types: [minor, patch]
+    ignore:
+      - dependency-name: "*"
+        update-types: [version-update:semver-major]
   - package-ecosystem: github-actions
     directory: /
     target-branch: codex/iron-pilot-staging
@@ -45,3 +58,6 @@ updates:
     groups:
       minor-and-patch:
         update-types: [minor, patch]
+    ignore:
+      - dependency-name: "*"
+        update-types: [version-update:semver-major]
