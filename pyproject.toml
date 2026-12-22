@@ -14,7 +14,7 @@ dependencies = ["typer>=0.16,<1"]
 sheets = ["google-api-python-client>=2.170,<3", "google-auth>=2.40,<3"]
 dev = [
   "bandit>=1.8,<2",
-  "mypy>=1.15,<2",
+  "mypy>=1.15,<3",
   "pre-commit>=4.2,<5",
   "pytest>=9.0.3,<10",
   "pytest-cov>=6.1,<7",
