@@ -34,7 +34,7 @@ from gym_tracker.service import GymService, WorkoutLift
 
 # The page is built in Geoffe-Ga/geoffe-gallinger (workshop-dashboard/). Copy a new
 # build here and update this hash together; don't edit the copy.
-PAGE_SHA256 = "0e31f225b7d147d2ed900b72f9e5d142c52a74b43c4f7e2cff2f1254e3f2a32e"
+PAGE_SHA256 = "21c792862c1956d6817de90eb5aa37eaed5d224cc04da2c47fde10a9b662f59c"
 ORIGIN = "https://mcp.example.test"
 ENDPOINT = f"{ORIGIN}/workshop/iron-goblin/mcp"
 ACCOUNT = "e1983ba3-3de2-4822-ba81-a63c5ec74ec0"

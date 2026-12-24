@@ -197,7 +197,8 @@ button {
 .wheel .tap {
   cursor: pointer;
 }
-.wheel .tap:focus-visible {
+/* A box around a round bubble looks broken, so keyboard focus darkens its rim. */
+.wheel .tap:focus {
   outline: none;
 }
 .wheel .tap:focus-visible .rim {
@@ -901,7 +902,7 @@ const drawable = (data) =>
  * open() for the second one, with openLabel; actLabel to reword the button.
  */
 function draw(root, data, options, openFeeling = null) {
-  const { mode, night, act, open, openLabel = 'Open', actLabel = (label) => label } = options;
+  const { mode, act, open, openLabel = 'Open', actLabel = (label) => label } = options;
   const card = mode === 'card';
   const { goblin } = data;
   const main = data.empty ? null : data.main;
