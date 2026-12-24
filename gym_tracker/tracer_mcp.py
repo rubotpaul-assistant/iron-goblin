@@ -159,12 +159,14 @@ def make_tools(openapi: dict[str, Any]) -> list[dict[str, Any]]:
     return [
         {
             "name": ACTIVE_TOOL,
+            "title": "See the active workout",
             "description": "Get the active scheduled workout and its prescriptions.",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
             "annotations": {"readOnlyHint": True},
         },
         {
             "name": RECORD_TOOL,
+            "title": "Record an exercise",
             "description": "Record three sets for a prescribed exercise. Reuse the key on retry.",
             "inputSchema": write_schema,
             "annotations": {
@@ -175,6 +177,7 @@ def make_tools(openapi: dict[str, Any]) -> list[dict[str, Any]]:
         },
         {
             "name": HISTORY_TOOL,
+            "title": "See training history",
             "description": "Get performed workouts for today, a local-date range, or recent days.",
             "inputSchema": {
                 "type": "object",

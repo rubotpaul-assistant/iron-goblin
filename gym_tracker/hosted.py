@@ -47,6 +47,7 @@ from gym_tracker.history_import import (
     HistoryWorkout,
     import_history_workout,
 )
+from gym_tracker.identity import ICONS, INSTRUCTIONS, WEBSITE_URL
 from gym_tracker.service import (
     GymError,
     GymService,
@@ -323,12 +324,15 @@ def create_hosted_app(
     resource = urlsplit(audience)
     origin = f"{resource.scheme}://{resource.netloc}"
     metadata_path = "/.well-known/oauth-protected-resource" + resource.path
-    server: Server[None, Request] = Server("Iron Goblin")
+    server: Server[None, Request] = Server(
+        "Iron Goblin", instructions=INSTRUCTIONS, website_url=WEBSITE_URL, icons=ICONS
+    )
     tools = [types.Tool.model_validate(tool) for tool in make_tools(openapi)]
     if sample_enabled:
         tools.append(
             types.Tool(
                 name=SAMPLE_TOOL,
+                title="Set up a practice workout",
                 description="Prepare a disposable workout for the staging rehearsal. "
                 "Use only when the tester explicitly requests synthetic data.",
                 inputSchema={
@@ -345,6 +349,7 @@ def create_hosted_app(
         tools.append(
             types.Tool(
                 name=HISTORY_IMPORT_TOOL,
+                title="Load an earlier workout",
                 description="Add one earlier workout, exported from another Iron Goblin, to this "
                 "account's history. Use only when the account holder asks to load their history. "
                 "Send each workout once with the same source; a rerun returns the first result.",
@@ -357,6 +362,7 @@ def create_hosted_app(
         tools.append(
             types.Tool(
                 name=EQUIPMENT_TOOL,
+                title="Set up equipment",
                 description="Set the loads a machine, stack or bar offers and attach it to this "
                 "account's exercises, so their next weights step through those loads. Use only "
                 "when the account holder describes their equipment. Use decrease for assisted "
@@ -371,6 +377,7 @@ def create_hosted_app(
         tools.append(
             types.Tool(
                 name=WEIGHT_CORRECTION_TOOL,
+                title="Correct a logged weight",
                 description="Fix the logged weight of sets in one of this account's recorded "
                 "results, such as a typo in loaded history. Use only when the account holder "
                 "asks for that correction. Take the workout, prescription and result revision "

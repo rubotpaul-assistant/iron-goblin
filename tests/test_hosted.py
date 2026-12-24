@@ -1,4 +1,5 @@
 import json
+from base64 import b64decode
 from pathlib import Path
 
 import httpx
@@ -82,7 +83,17 @@ async def test_iron_hosted_workout_isolated_and_revocable(tmp_path: Path) -> Non
                 streamable_http_client(ENDPOINT, http_client=client) as (incoming, outgoing, _),
                 ClientSession(incoming, outgoing) as session,
             ):
-                await session.initialize()
+                handshake = await session.initialize()
+                # Claude's limits: one inline PNG, 64 to 128 px, under 10 KB, in a serverInfo
+                # under about 16,000 characters.
+                icon = (handshake.serverInfo.icons or [])[0]
+                png = b64decode(icon.src.removeprefix("data:image/png;base64,"))
+                assert png[1:4] == b"PNG"
+                assert (int.from_bytes(png[16:20]), int.from_bytes(png[20:24])) == (128, 128)
+                assert len(png) < 10_000
+                assert len(handshake.serverInfo.model_dump_json()) < 16_000
+                assert "Iron Goblin" in (handshake.instructions or "")
+                assert all(tool.title for tool in (await session.list_tools()).tools)
                 initial = await session.call_tool(ACTIVE_TOOL, {})
                 assert initial.structuredContent == {"workout": None}
                 rejected = await session.call_tool(SAMPLE_TOOL, {"confirmed": 1})
