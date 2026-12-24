@@ -131,6 +131,16 @@ class PerformedWorkout:
     results: tuple[PerformedExercise, ...]
 
 
+@dataclass(frozen=True)
+class WorkoutLift:
+    """One lift in the active workout, with the weight performed or prescribed."""
+
+    name: str
+    status: str
+    weight: float | None
+    unit: str
+
+
 class GymService:
     """Own workout selection, mutation, history, and progression."""
 
@@ -936,6 +946,34 @@ class GymService:
                 (workout["workout_id"],),
             )
             return dict(workout) | {"prescriptions": [dict(row) for row in prescriptions]}
+
+    def active_scheduled_lifts(self, owner_id: int) -> tuple[WorkoutLift, ...]:
+        """Read the names, states and weights in the owner's active scheduled workout.
+
+        A performed lift reports its final set, the working weight that progression uses.
+        """
+        with self.database.connect() as connection:
+            connection.execute("BEGIN")
+            rows = connection.execute(
+                """SELECT wx.workout_session_id,wx.exercise_id,wx.status,wx.unit,
+                e.canonical_name,COALESCE((SELECT s.weight FROM sets s
+                 WHERE s.workout_exercise_id=wx.id ORDER BY s.set_number DESC LIMIT 1),
+                 wx.prescribed_weight) AS weight
+                FROM workout_exercises wx JOIN workout_sessions ws ON ws.id=wx.workout_session_id
+                JOIN exercises e ON e.id=wx.exercise_id
+                WHERE ws.user_id=? AND ws.source='scheduled' AND ws.status='active'
+                AND wx.status<>'deleted' ORDER BY wx.sequence""",
+                (owner_id,),
+            ).fetchall()
+            lifts = []
+            for row in rows:
+                weight = row["weight"]
+                if weight is None:
+                    weight, _ = self._prior_prescription(
+                        connection, row["workout_session_id"], row["exercise_id"]
+                    )
+                lifts.append(WorkoutLift(row["canonical_name"], row["status"], weight, row["unit"]))
+            return tuple(lifts)
 
     def record_scheduled_result(
         self,

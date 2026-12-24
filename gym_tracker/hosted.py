@@ -20,7 +20,9 @@ from mcp import types
 from mcp.server.lowlevel import Server
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from mcp.server.transport_security import TransportSecuritySettings
+from mcp.shared.exceptions import McpError
 from pydantic import (
+    AnyUrl,
     AwareDatetime,
     BaseModel,
     ConfigDict,
@@ -37,6 +39,16 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
 
+from gym_tracker.dashboard import (
+    DASHBOARD_TOOL,
+    PAGE_META,
+    PAGE_TYPE,
+    PAGE_URI,
+    TOOL,
+    dashboard,
+    page_html,
+    summary,
+)
 from gym_tracker.db import Database
 from gym_tracker.domain import Category, Orientation
 from gym_tracker.history_import import (
@@ -63,6 +75,7 @@ SAMPLE_TOOL = "iron_goblin_stage_sample_workout"
 HISTORY_IMPORT_TOOL = "iron_goblin_import_history_workout"
 EQUIPMENT_TOOL = "iron_goblin_set_exercise_equipment"
 WEIGHT_CORRECTION_TOOL = "iron_goblin_correct_set_weights"
+RESOURCE_NOT_FOUND = -32002
 _LOAD_PATTERN = r"^[0-9]{1,6}(\.[0-9]{1,3})?$"
 
 
@@ -208,6 +221,11 @@ class AuthorizedOwner:
             raise TracerAccessDenied("INSUFFICIENT_SCOPE")
         return self.owner_id, self.time_zone
 
+    def dashboard(self) -> dict[str, Any]:
+        """Return this account's current workout as the dashboard page draws it."""
+        self.context(None, WorkoutScope.READ)
+        return dashboard(self.service.active_scheduled_lifts(self.owner_id))
+
     def sample(self) -> dict[str, Any]:
         self.context(None, WorkoutScope.WRITE)
         equipment_name = "Staging fixture machine"
@@ -327,7 +345,7 @@ def create_hosted_app(
     server: Server[None, Request] = Server(
         "Iron Goblin", instructions=INSTRUCTIONS, website_url=WEBSITE_URL, icons=ICONS
     )
-    tools = [types.Tool.model_validate(tool) for tool in make_tools(openapi)]
+    tools = [types.Tool.model_validate(tool) for tool in [*make_tools(openapi), TOOL]]
     if sample_enabled:
         tools.append(
             types.Tool(
@@ -395,6 +413,19 @@ def create_hosted_app(
         if request is None:
             return _tool_error("UNAUTHENTICATED")
         owner = cast(AuthorizedOwner, request.state.iron_owner)
+        if name == DASHBOARD_TOOL:
+            if arguments:
+                return _tool_error("INVALID_INPUT")
+            try:
+                shown = await run_in_threadpool(owner.dashboard)
+            except TracerAccessDenied:
+                return _tool_error("INSUFFICIENT_SCOPE")
+            except SQLiteError:
+                return _tool_error("UNAVAILABLE")
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=summary(shown))],
+                structuredContent=shown,
+            )
         if name == SAMPLE_TOOL and sample_enabled:
             if arguments.keys() != {"confirmed"} or arguments["confirmed"] is not True:
                 return _tool_error("CONFIRMATION_REQUIRED")
@@ -478,8 +509,38 @@ def create_hosted_app(
             return _tool_error("INVALID_INPUT")
         return types.CallToolResult.model_validate(result["result"])
 
+    def require_read() -> None:
+        """Check the grant before offering the page, though it holds no account data."""
+        request = server.request_context.request
+        code = "UNAUTHENTICATED"
+        if request is not None:
+            try:
+                cast(AuthorizedOwner, request.state.iron_owner).context(None, WorkoutScope.READ)
+                return
+            except TracerAccessDenied as exc:
+                code = str(exc)
+        raise McpError(types.ErrorData(code=types.INVALID_REQUEST, message=code))
+
+    async def list_resources(_request: types.ListResourcesRequest) -> types.ServerResult:
+        require_read()
+        page = types.Resource(
+            uri=AnyUrl(PAGE_URI), name="iron-dashboard", title="Iron dashboard", mimeType=PAGE_TYPE
+        )
+        return types.ServerResult(types.ListResourcesResult(resources=[page]))
+
+    async def read_resource(request: types.ReadResourceRequest) -> types.ServerResult:
+        require_read()
+        if str(request.params.uri) != PAGE_URI:
+            raise McpError(types.ErrorData(code=RESOURCE_NOT_FOUND, message="Resource not found"))
+        page = types.TextResourceContents(
+            uri=request.params.uri, mimeType=PAGE_TYPE, text=page_html(), _meta=PAGE_META
+        )
+        return types.ServerResult(types.ReadResourceResult(contents=[page]))
+
     server.list_tools()(list_tools)  # type: ignore[no-untyped-call]
     server.call_tool(validate_input=False)(call_tool)
+    server.request_handlers[types.ListResourcesRequest] = list_resources
+    server.request_handlers[types.ReadResourceRequest] = read_resource
 
     manager = StreamableHTTPSessionManager(
         app=server,

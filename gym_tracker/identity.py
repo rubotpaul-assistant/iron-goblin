@@ -12,7 +12,8 @@ WEBSITE_URL = "https://geoffe-gallinger.com/workshop/iron-goblin/"
 INSTRUCTIONS = (
     "Iron Goblin holds the signed-in account's strength training: the active workout with its "
     "prescribed exercises, and the history of what was performed. Read the active workout first; "
-    "it carries the IDs that recording a result needs."
+    "it carries the IDs that recording a result needs. "
+    "iron_goblin_show_dashboard draws the current workout as a card."
 )
 _PNG = (
     "iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAMAAAD04JH5AAAAwFBMVEXcgyYcGRaLvU4mIxogHReQxVHkiCdZYmoSDQpUXG"
