@@ -37,7 +37,7 @@ from gym_tracker.service import GymService, LiftSet, PriorStrengthResult, Workou
 
 # The page is built in Geoffe-Ga/geoffe-gallinger (workshop-dashboard/). Copy a new
 # build here and update this hash together; don't edit the copy.
-PAGE_SHA256 = "3690f526e55f58163a6cde58960ae4057913e32f6e50fd439b4412417261fd15"
+PAGE_SHA256 = "1f86c17f3c68bd01d43ee79e345335ea212faa134b65da1362efd8df0180a134"
 ORIGIN = "https://mcp.example.test"
 ENDPOINT = f"{ORIGIN}/workshop/iron-goblin/mcp"
 ACCOUNT = "e1983ba3-3de2-4822-ba81-a63c5ec74ec0"
