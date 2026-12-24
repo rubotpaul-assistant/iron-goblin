@@ -2,7 +2,7 @@
 
 import os
 import socket
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
@@ -51,6 +51,7 @@ from gym_tracker.dashboard import (
 )
 from gym_tracker.db import Database
 from gym_tracker.domain import Category, Orientation
+from gym_tracker.history import HISTORY, LINE, SHOW_HISTORY_TOOL, first_day, history
 from gym_tracker.history_import import (
     ExerciseClass,
     HistoryExercise,
@@ -226,6 +227,12 @@ class AuthorizedOwner:
         self.context(None, WorkoutScope.READ)
         return dashboard(self.service.active_scheduled_lifts(self.owner_id))
 
+    def history(self) -> dict[str, Any]:
+        """Return this account's last year of lifts as the dashboard page draws them."""
+        self.context(None, WorkoutScope.READ)
+        today = self.now().astimezone(self.time_zone).date()
+        return history(self.service.performed_lift_sets(self.owner_id, first_day(today), today))
+
     def sample(self) -> dict[str, Any]:
         self.context(None, WorkoutScope.WRITE)
         equipment_name = "Staging fixture machine"
@@ -279,6 +286,15 @@ class AuthorizedOwner:
         """Fix logged weights in one of this account's recorded results."""
         self.context(None, WorkoutScope.WRITE)
         return self.service.correct_performed_set_weights(self.owner_id, request.to_correction())
+
+
+# What each of the page's tools reads, and the line it says beside that.
+PAGE_TOOLS: dict[
+    str, tuple[Callable[[AuthorizedOwner], dict[str, Any]], Callable[[dict[str, Any]], str]]
+] = {
+    DASHBOARD_TOOL: (AuthorizedOwner.dashboard, summary),
+    SHOW_HISTORY_TOOL: (AuthorizedOwner.history, lambda _shown: LINE),
+}
 
 
 @dataclass(frozen=True)
@@ -345,7 +361,7 @@ def create_hosted_app(
     server: Server[None, Request] = Server(
         "Iron Goblin", instructions=INSTRUCTIONS, website_url=WEBSITE_URL, icons=ICONS
     )
-    tools = [types.Tool.model_validate(tool) for tool in [*make_tools(openapi), TOOL]]
+    tools = [types.Tool.model_validate(tool) for tool in [*make_tools(openapi), TOOL, HISTORY]]
     if sample_enabled:
         tools.append(
             types.Tool(
@@ -413,17 +429,18 @@ def create_hosted_app(
         if request is None:
             return _tool_error("UNAUTHENTICATED")
         owner = cast(AuthorizedOwner, request.state.iron_owner)
-        if name == DASHBOARD_TOOL:
+        if name in PAGE_TOOLS:
+            read, describe = PAGE_TOOLS[name]
             if arguments:
                 return _tool_error("INVALID_INPUT")
             try:
-                shown = await run_in_threadpool(owner.dashboard)
+                shown = await run_in_threadpool(read, owner)
             except TracerAccessDenied:
                 return _tool_error("INSUFFICIENT_SCOPE")
             except SQLiteError:
                 return _tool_error("UNAVAILABLE")
             return types.CallToolResult(
-                content=[types.TextContent(type="text", text=summary(shown))],
+                content=[types.TextContent(type="text", text=describe(shown))],
                 structuredContent=shown,
             )
         if name == SAMPLE_TOOL and sample_enabled:

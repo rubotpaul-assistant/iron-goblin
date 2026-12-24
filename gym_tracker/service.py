@@ -141,6 +141,18 @@ class WorkoutLift:
     unit: str
 
 
+@dataclass(frozen=True)
+class LiftSet:
+    """One performed set and the local day it counts for."""
+
+    exercise_id: int
+    name: str
+    day: str
+    reps: int
+    weight: float
+    unit: str
+
+
 class GymService:
     """Own workout selection, mutation, history, and progression."""
 
@@ -1325,6 +1337,24 @@ class GymService:
             )
             workout["sets"].append(evidence)
         return list(workouts.values())
+
+    def performed_lift_sets(
+        self, owner_id: int, from_date: date, through_date: date
+    ) -> tuple[LiftSet, ...]:
+        """Read the owner's sets with at least one rep, newest day first, in an inclusive range."""
+        with self.database.connect() as connection:
+            rows = connection.execute(
+                """SELECT wx.exercise_id,e.canonical_name AS name,
+                COALESCE(wx.performed_local_date,ws.local_date) AS day,
+                s.completed_reps AS reps,s.weight,s.unit
+                FROM workout_sessions ws JOIN workout_exercises wx ON wx.workout_session_id=ws.id
+                JOIN exercises e ON e.id=wx.exercise_id
+                JOIN sets s ON s.workout_exercise_id=wx.id
+                WHERE ws.user_id=? AND s.completed_reps>0 AND day BETWEEN ? AND ?
+                ORDER BY day DESC,ws.started_at DESC,ws.id DESC,wx.sequence,s.set_number DESC""",
+                (owner_id, from_date.isoformat(), through_date.isoformat()),
+            ).fetchall()
+        return tuple(LiftSet(**dict(row)) for row in rows)
 
     def history_summary(self, user: str) -> dict[str, Any]:
         """Summarize user history from recorded sets, excluding empty session shells."""
