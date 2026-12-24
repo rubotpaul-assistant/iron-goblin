@@ -87,7 +87,7 @@ def _weight(lift: WorkoutLift) -> str:
         return "You pick"
     if not lift.weight:
         return "Body"
-    amount = f"{lift.weight:,.2f}".rstrip("0").rstrip(".")
+    amount = f"{lift.weight:,.3f}".rstrip("0").rstrip(".")
     return _short(f"{amount} {lift.unit}")
 
 

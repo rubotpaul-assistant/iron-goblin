@@ -34,7 +34,7 @@ from gym_tracker.service import GymService, WorkoutLift
 
 # The page is built in Geoffe-Ga/geoffe-gallinger (workshop-dashboard/). Copy a new
 # build here and update this hash together; don't edit the copy.
-PAGE_SHA256 = "21c792862c1956d6817de90eb5aa37eaed5d224cc04da2c47fde10a9b662f59c"
+PAGE_SHA256 = "3690f526e55f58163a6cde58960ae4057913e32f6e50fd439b4412417261fd15"
 ORIGIN = "https://mcp.example.test"
 ENDPOINT = f"{ORIGIN}/workshop/iron-goblin/mcp"
 ACCOUNT = "e1983ba3-3de2-4822-ba81-a63c5ec74ec0"
@@ -146,6 +146,7 @@ def test_long_names_are_cut_at_a_word(name: str, label: str) -> None:
         (0, "Body"),
         (100, "100 lb"),
         (97.5, "97.5 lb"),
+        (1.125, "1.125 lb"),
         (1050, "1,050 lb"),
     ],
 )
