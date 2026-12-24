@@ -5,5 +5,6 @@
 !README.md
 !gym_tracker/
 !gym_tracker/*.py
+!gym_tracker/goblin-dashboard.html
 !contracts/
 !contracts/iron-tracer-openapi.json
