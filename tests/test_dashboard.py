@@ -1,13 +1,15 @@
-"""The dashboard tool, its data and the page that draws it."""
+"""The dashboard and history tools, their data and the page that draws them."""
 
 import hashlib
 import json
 import sqlite3
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
@@ -29,12 +31,13 @@ from gym_tracker.dashboard import (
 )
 from gym_tracker.db import Database
 from gym_tracker.domain import Category, Orientation
-from gym_tracker.hosted import HostedAuthorizer, create_hosted_app
-from gym_tracker.service import GymService, WorkoutLift
+from gym_tracker.history import LINE, SHOW_HISTORY_TOOL, history
+from gym_tracker.hosted import AuthorizedOwner, HostedAuthorizer, create_hosted_app
+from gym_tracker.service import GymService, LiftSet, PriorStrengthResult, WorkoutLift
 
 # The page is built in Geoffe-Ga/geoffe-gallinger (workshop-dashboard/). Copy a new
 # build here and update this hash together; don't edit the copy.
-PAGE_SHA256 = "3690f526e55f58163a6cde58960ae4057913e32f6e50fd439b4412417261fd15"
+PAGE_SHA256 = "1f86c17f3c68bd01d43ee79e345335ea212faa134b65da1362efd8df0180a134"
 ORIGIN = "https://mcp.example.test"
 ENDPOINT = f"{ORIGIN}/workshop/iron-goblin/mcp"
 ACCOUNT = "e1983ba3-3de2-4822-ba81-a63c5ec74ec0"
@@ -323,16 +326,23 @@ async def test_the_dashboard_follows_the_workout_and_writes_nothing(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("tool", "read"),
+    [
+        (DASHBOARD_TOOL, "active_scheduled_lifts"),
+        (SHOW_HISTORY_TOOL, "performed_lift_sets"),
+    ],
+)
 async def test_a_storage_failure_is_a_plain_error(
-    service: GymService, monkeypatch: pytest.MonkeyPatch
+    service: GymService, monkeypatch: pytest.MonkeyPatch, tool: str, read: str
 ) -> None:
-    def fail(_owner_id: int) -> None:
+    def fail(*_arguments: object) -> None:
         raise sqlite3.OperationalError("private path")
 
-    monkeypatch.setattr(service, "active_scheduled_lifts", fail)
+    monkeypatch.setattr(service, read, fail)
     async with connect(service, ["workouts:read"]) as session:
         await session.initialize()
-        failed = await session.call_tool(DASHBOARD_TOOL, {})
+        failed = await session.call_tool(tool, {})
     assert failed.isError
     assert failed.structuredContent == {"error": {"code": "UNAVAILABLE"}}
     assert "private path" not in failed.model_dump_json()
@@ -364,3 +374,243 @@ def test_a_lift_without_its_own_weight_uses_the_last_result(service: GymService)
     lifts = service.active_scheduled_lifts(1)
     assert {entry.name: entry.weight for entry in lifts} == recommended
     assert lifts[0].weight is not None
+
+
+def lift_set(exercise_id: int, day: str, weight: float, reps: int = 5, unit: str = "lb") -> LiftSet:
+    return LiftSet(exercise_id, f"Lift {exercise_id}", day, reps, weight, unit)
+
+
+def test_history_draws_the_heaviest_set_of_each_day() -> None:
+    sets = [
+        lift_set(7, "2026-08-16", 90),
+        lift_set(7, "2026-08-16", 97.5, 2),
+        lift_set(7, "2026-08-16", 80),
+        lift_set(4, "2026-08-16", 40),
+        lift_set(7, "2026-08-02", 85),
+    ]
+    assert history(sets) == {
+        "version": 1,
+        "goblin": "iron",
+        "kind": "lines",
+        "series": [
+            {
+                "id": "lift-1",
+                "name": "Lift 7",
+                "unit": "lb",
+                "glyph": "barbell",
+                "points": [("2026-08-02", 85), ("2026-08-16", 97.5)],
+            },
+            {
+                "id": "lift-2",
+                "name": "Lift 4",
+                "unit": "lb",
+                "glyph": "dumbbell",
+                "points": [("2026-08-16", 40)],
+            },
+        ],
+    }
+
+
+def test_a_body_weight_lift_counts_reps_until_weight_is_added() -> None:
+    (series,) = history(
+        [lift_set(1, "2026-08-16", 0, 12), lift_set(1, "2026-08-16", 0, 15), lift_set(1, "a", 0, 9)]
+    )["series"]
+    assert (series["unit"], series["points"]) == ("reps", [("a", 9), ("2026-08-16", 15)])
+    (series,) = history([lift_set(1, "b", 0, 12), lift_set(1, "a", 25, 5)])["series"]
+    assert (series["unit"], series["points"]) == ("lb", [("a", 25), ("b", 0)])
+
+
+def test_a_lift_in_both_units_keeps_the_newest_one() -> None:
+    pounds, kilos = lift_set(1, "b", 225), lift_set(1, "a", 100, unit="kg")
+    (series,) = history([pounds, kilos])["series"]
+    assert (series["unit"], series["points"]) == ("lb", [("a", 220.5), ("b", 225)])
+    (series,) = history([lift_set(1, "b", 100, unit="kg"), lift_set(1, "a", 225)])["series"]
+    assert (series["unit"], series["points"]) == ("kg", [("a", 102.1), ("b", 100)])
+
+
+def test_a_unit_that_cannot_be_converted_is_left_out() -> None:
+    sets = [lift_set(1, "b", 100), lift_set(1, "a", 6, unit="plates")]
+    assert history(sets)["series"][0]["points"] == [("b", 100)]
+
+
+def test_history_keeps_the_twelve_newest_lifts() -> None:
+    series = history([lift_set(number, "2026-08-16", 50) for number in range(20, 0, -1)])["series"]
+    assert [entry["name"] for entry in series] == [f"Lift {number}" for number in range(20, 8, -1)]
+    assert [entry["id"] for entry in series] == [f"lift-{number}" for number in range(1, 13)]
+    assert [entry["glyph"] for entry in series] == ["barbell", "dumbbell", "kettle"] * 4
+
+
+def record(
+    service: GymService,
+    owner_id: int,
+    day: date,
+    *names: str,
+    weights: tuple[int, int, int] = (50, 60, 55),
+    reps: tuple[int, int, int] = (5, 5, 4),
+) -> None:
+    """Record made-up lifts on one day through the service."""
+    with service.database.connect() as connection:
+        results = []
+        for name in names:
+            row = connection.execute(
+                "SELECT id FROM exercises WHERE canonical_name=? AND owner_id=?",
+                (name.title(), owner_id),
+            ).fetchone()
+            results.append(
+                PriorStrengthResult(
+                    int(row["id"]), tuple(Decimal(weight) for weight in weights), reps, "lb", 3
+                )
+            )
+        service.record_prior_strength_workout(
+            connection, owner_id, day, tuple(results), time_zone=ZoneInfo("UTC")
+        )
+
+
+async def show_history(session: ClientSession) -> dict[str, Any]:
+    result = await session.call_tool(SHOW_HISTORY_TOOL, {})
+    assert not result.isError
+    (text,) = result.content
+    assert isinstance(text, TextContent)
+    assert text.text == LINE
+    assert result.structuredContent is not None
+    return result.structuredContent
+
+
+@pytest.fixture
+def today(monkeypatch: pytest.MonkeyPatch) -> date:
+    """Set the clock to half past midnight in London, while it is still the 16th in UTC."""
+    monkeypatch.setattr(
+        AuthorizedOwner, "now", lambda _self: datetime(2026, 8, 16, 23, 30, tzinfo=UTC)
+    )
+    return date(2026, 8, 17)
+
+
+@pytest.mark.anyio
+async def test_history_is_for_the_page_and_not_the_assistant(service: GymService) -> None:
+    async with connect(service, ["workouts:read"]) as session:
+        await session.initialize()
+        tool = {tool.name: tool for tool in (await session.list_tools()).tools}[SHOW_HISTORY_TOOL]
+        assert tool.title == "Show the history"
+        assert tool.meta == {"ui": {"visibility": ["app"]}}
+        assert tool.annotations is not None
+        assert tool.annotations.readOnlyHint
+        refused = await session.call_tool(SHOW_HISTORY_TOOL, {"account_id": 1})
+        assert refused.isError
+        assert refused.structuredContent == {"error": {"code": "INVALID_INPUT"}}
+    async with connect(service, ["workouts:write"]) as session:
+        await session.initialize()
+        denied = await session.call_tool(SHOW_HISTORY_TOOL, {})
+        assert denied.isError
+        assert denied.structuredContent == {"error": {"code": "INSUFFICIENT_SCOPE"}}
+
+
+@pytest.mark.anyio
+async def test_history_is_empty_for_a_new_account(service: GymService, owner_id: int) -> None:
+    before = contents(service)
+    async with connect(service, ["workouts:read"]) as session:
+        await session.initialize()
+        assert await show_history(session) == {
+            "version": 1,
+            "goblin": "iron",
+            "kind": "lines",
+            "series": [],
+        }
+    assert contents(service) == before
+
+
+@pytest.mark.anyio
+async def test_history_matches_the_performed_history(
+    service: GymService, owner_id: int, today: date
+) -> None:
+    seed(service, owner_id)
+    record(service, owner_id, today, "fixture pull", "fixture press")
+    # A gap of a month, then two workouts on one day.
+    earlier = today - timedelta(days=30)
+    record(service, owner_id, earlier, "fixture squat", "fixture press", weights=(40, 40, 45))
+    record(service, owner_id, earlier, "fixture press", weights=(70, 40, 40))
+    # A heavier set that was missed is on record, but wasn't lifted.
+    record(service, owner_id, earlier, "fixture squat", weights=(40, 40, 95), reps=(5, 5, 0))
+    with service.database.connect() as connection:
+        connection.execute("UPDATE workout_sessions SET notes='private words'")
+        connection.execute("UPDATE exercises SET notes='private words'")
+        connection.execute("UPDATE equipment SET notes='private words'")
+        connection.execute("UPDATE sets SET notes='private words',technical_failure=1")
+    before = contents(service)
+    async with connect(service, ["workouts:read"]) as session:
+        await session.initialize()
+        data = await show_history(session)
+        performed = await session.call_tool("iron_goblin_get_performed_history", {})
+    assert contents(service) == before
+    assert performed.structuredContent is not None
+    heaviest: dict[tuple[int, str], float] = {}
+    for workout in performed.structuredContent["workouts"]:
+        for entry in workout["sets"]:
+            if entry["completed_reps"]:
+                key = (entry["exercise_id"], entry["performed_local_date"])
+                heaviest[key] = max(entry["weight"], heaviest.get(key, 0))
+    points = [point for series in data["series"] for point in series["points"]]
+    assert sorted(points) == sorted([day, weight] for (_, day), weight in heaviest.items())
+    assert [(series["name"], series["unit"], series["points"]) for series in data["series"]] == [
+        ("Fixture Pull", "lb", [["2026-08-17", 60]]),
+        ("Fixture Press", "lb", [["2026-07-18", 70], ["2026-08-17", 60]]),
+        ("Fixture Squat", "lb", [["2026-07-18", 45]]),
+    ]
+    text = json.dumps(data).lower()
+    words = ("private", "words", "rir", "failure", "workout", "machine", "exercise", "status")
+    assert not [word for word in words if word in text]
+
+
+@pytest.mark.anyio
+async def test_history_covers_a_year_of_the_accounts_own_days(
+    service: GymService, owner_id: int, today: date
+) -> None:
+    seed(service, owner_id)
+    # A day too old, the first and last days of the year, and a day to come.
+    for back in (365, 364, 0, -1):
+        record(service, owner_id, date(2026, 8, 1), "fixture press")
+        with service.database.connect() as connection:
+            connection.execute(
+                """UPDATE workout_exercises SET performed_local_date=?
+                WHERE id=(SELECT MAX(id) FROM workout_exercises)""",
+                (str(today - timedelta(days=back)),),
+            )
+    async with connect(service, ["workouts:read"]) as session:
+        await session.initialize()
+        (series,) = (await show_history(session))["series"]
+    assert series["points"] == [["2025-08-18", 60], ["2026-08-17", 60]]
+
+
+@pytest.mark.anyio
+async def test_history_stays_with_its_owner_and_keeps_long_names(
+    service: GymService, owner_id: int, today: date
+) -> None:
+    seed(service, 1)
+    record(service, 1, today, "fixture press")
+    seed(service, owner_id)
+    record(service, owner_id, today, "fixture pull")
+    name = "Single Arm Machine Row With The Bench Set Low " * 2
+    with service.database.connect() as connection:
+        connection.execute(
+            "UPDATE exercises SET canonical_name=? WHERE owner_id=? AND canonical_name=?",
+            (name, owner_id, "Fixture Pull"),
+        )
+    async with connect(service, ["workouts:read"]) as session:
+        await session.initialize()
+        data = await show_history(session)
+    assert [series["name"] for series in data["series"]] == [name.strip()]
+
+
+@pytest.mark.anyio
+async def test_deleted_lifts_leave_the_history(
+    service: GymService, owner_id: int, today: date
+) -> None:
+    seed(service, owner_id)
+    record(service, owner_id, today, "fixture press")
+    with service.database.connect() as connection:
+        workout_id = int(connection.execute("SELECT MAX(id) FROM workout_sessions").fetchone()[0])
+    target = service.performed_workout_reference(owner_id, workout_id)
+    with service.database.connect() as connection:
+        service.delete_performed_workout(connection, owner_id, target)
+    async with connect(service, ["workouts:read"]) as session:
+        await session.initialize()
+        assert (await show_history(session))["series"] == []
