@@ -121,6 +121,26 @@ button {
   color: var(--pill-text);
   background: var(--low);
 }
+/* What a pressed button came to. Empty until then, and it takes no room. */
+.told {
+  margin: 0;
+  color: var(--low);
+  font-size: 15px;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+.told:not(:empty) {
+  padding-top: 10px;
+}
+.told q,
+.told b {
+  display: block;
+  -webkit-user-select: all;
+  user-select: all;
+}
+.told q {
+  font-weight: 700;
+}
 .panel {
   margin: 0;
   padding: 6px 16px;
@@ -1196,8 +1216,9 @@ const drawable = (data) =>
 
 /**
  * Draws a dashboard.
- * options: mode 'page' or 'card'; night; act(say) for the main button;
- * open() for the second one, with openLabel; actLabel to reword the button;
+ * options: mode 'page' or 'card'; night; act(say, tell) for the main button;
+ * open(tell) for the second one, with openLabel; actLabel to reword the button;
+ * tell(words, { say, place }) writes one short line about the button that was pressed;
  * past, an object with ask(args), to put the goblin's history under a page.
  */
 function draw(root, data, options) {
@@ -1213,27 +1234,43 @@ function draw(root, data, options) {
     const button =
       act && data.action ? `<button class="pill" data-act>${esc(actLabel(data.action.label))}</button>` : '';
     const second = open ? `<button class="plain" data-more>${esc(openLabel)}</button>` : '';
+    const both = [button && button + toldLine('act'), second && second + toldLine('more')];
     const small = goblin === 'freedom' ? '' : minis(data, colors);
     if (card) {
       return (
         `<div class="sky in">${hero(goblin, colors, main)}<div>${nameTag(goblin)}${line}</div></div>` +
-        `<div class="hill"><div class="in">${small}${goblin === 'freedom' ? panel(openItems(data, true) + doneItems(data, true)) : ''}${button || second ? `<div class="do">${button}${second}</div>` : ''}</div></div>`
+        `<div class="hill"><div class="in">${small}${goblin === 'freedom' ? panel(openItems(data, true) + doneItems(data, true)) : ''}${button || second ? `<div class="do">${button}${second}</div>${toldLine('act')}${toldLine('more')}` : ''}</div></div>`
       );
     }
     // Mood's circles are its history too, so they take the whole sky.
     if (moods)
-      return `${nameTag(goblin)}<div class="sky moods" data-past></div><div class="hill"><div class="in">${data.empty ? line : ''}${button}${second}</div></div>`;
+      return `${nameTag(goblin)}<div class="sky moods" data-past></div><div class="hill"><div class="in">${data.empty ? line : ''}${both.join('')}</div></div>`;
     return (
       `${nameTag(goblin)}<div class="sky">${hero(goblin, colors, main)}</div>` +
-      `<div class="hill"><div class="in">${small}${nextAsk(data) || line}${panel(openItems(data, false) + (past ? '' : doneItems(data, false)))}${button}` +
-      `${past ? '<section class="past" data-past></section>' : ''}${second}</div></div>`
+      `<div class="hill"><div class="in">${small}${nextAsk(data) || line}${panel(openItems(data, false) + (past ? '' : doneItems(data, false)))}${both[0]}` +
+      `${past ? '<section class="past" data-past></section>' : ''}${both[1]}</div></div>`
     );
   });
-  root.querySelector('[data-act]')?.addEventListener('click', () => act(String(data.action.say)));
-  root.querySelector('[data-more]')?.addEventListener('click', () => open());
+  const [tellAct, tellMore] = [teller(root, 'act'), teller(root, 'more')];
+  root.querySelector('[data-act]')?.addEventListener('click', () => act(String(data.action.say), tellAct));
+  root.querySelector('[data-more]')?.addEventListener('click', () => open(tellMore));
   const place = root.querySelector('[data-past]');
   if (place) drawPast(place, past, data, palette(goblin, options.night));
 }
+
+/** Where a button's answer goes. It is there from the start, so screen readers hear it fill. */
+const toldLine = (button) => `<p class="told" role="status" data-told="${button}"></p>`;
+/**
+ * Writes that line: words, then what to say or where to go, easy to select. It
+ * keeps to the line it was pressed beside, so an answer that comes after the
+ * page was drawn again is dropped.
+ */
+const teller = (root, button) => {
+  const line = root.querySelector(`[data-told="${button}"]`);
+  return (words, { say, place } = {}) => {
+    line.innerHTML = esc(words) + (say ? ` <q>${esc(say)}</q>` : '') + (place ? ` <b>${esc(place)}</b>` : '');
+  };
+};
 
 /** A quiet screen with one sentence, such as the sign-in door or an error. */
 function door(root, goblin, options) {
@@ -1978,6 +2015,8 @@ function drawPast(place, past, data, colors) {
 // The page's side of MCP Apps (spec 2026-01-26): plain JSON-RPC over
 // postMessage with the chat that embeds it. It asks for nothing it doesn't use.
 const SITE = 'https://geoffe-gallinger.com/workshop/';
+/** How long a pressed button waits before it says that no answer came. */
+const PATIENCE = 6000;
 const prefersNight = () => matchMedia('(prefers-color-scheme: dark)').matches;
 
 function connectToChat(root) {
@@ -1998,19 +2037,60 @@ function connectToChat(root) {
       waiting.set(nextId, { resolve, reject });
       post({ id: nextId, method, params });
     });
-  // A chat may refuse any request; the card just stays as it is.
+  // The person never asked for the greeting, so nobody needs to hear it was refused.
   const tryTo = (method, params) => ask(method, params).catch(() => undefined);
+  /** Asks because the person pressed a button. A chat refuses with an error or with isError. */
+  const press = (method, params) =>
+    ask(method, params).then(
+      (answer) => (answer?.isError ? 'refused' : (answer ?? {})),
+      () => 'refused',
+    );
+  /** The same, or 'silent' once we've waited long enough: some chats never answer. */
+  const soon = (answer) =>
+    Promise.race([
+      answer,
+      new Promise((resolve) => {
+        setTimeout(() => resolve('silent'), PATIENCE);
+      }),
+    ]);
 
   const full = () => context.displayMode === 'fullscreen';
   const link = () => (String(data?.link).startsWith(SITE) ? data.link : null);
+  const giveAddress = (tell) => tell('Your dashboard is at', { place: link().replace('https://', '') });
+  /** Opens the dashboard on the site, or says where it is. */
+  async function openLink(tell) {
+    tell('');
+    const answer = can.openLinks ? await soon(press('ui/open-link', { url: link() })) : 'refused';
+    if (answer === 'refused' || answer === 'silent') giveAddress(tell);
+  }
+  /** A chat that lists full screen may still turn it down: it answers with the mode it kept. */
+  async function openFull(tell) {
+    tell('');
+    const answer = await soon(press('ui/request-display-mode', { mode: 'fullscreen' }));
+    if (answer.mode === 'fullscreen' || full()) return;
+    if (!link()) tell('This chat can’t open it here.');
+    // A slow chat may still open it, so don't open the site as well.
+    else if (answer === 'silent') giveAddress(tell);
+    else await openLink(tell);
+  }
+  let taps = 0;
+  async function send(say, tell) {
+    taps += 1;
+    const tap = taps;
+    // After a second tap, only that one's answer matters.
+    const tellLatest = (...line) => tap === taps && tell(...line);
+    tell('');
+    const answer = press('ui/message', { role: 'user', content: [{ type: 'text', text: say }] });
+    if ((await soon(answer)) === 'silent') tellLatest('No answer from the chat. You can say:', { say });
+    // It may still come, once the person has allowed it.
+    if ((await answer) === 'refused') tellLatest('That didn’t go through. You can say:', { say });
+    else tellLatest('Carry on in the chat.');
+  }
   function second() {
     if (!full() && context.availableDisplayModes?.includes('fullscreen'))
-      return { openLabel: 'Open', open: () => tryTo('ui/request-display-mode', { mode: 'fullscreen' }) };
+      return { openLabel: 'Open', open: openFull };
     if (can.openLinks && link())
-      return {
-        openLabel: full() ? 'Open on the web' : 'Open',
-        open: () => tryTo('ui/open-link', { url: link() }),
-      };
+      return { openLabel: full() ? 'Open on the web' : 'Open', open: openLink };
     return {};
   }
   /** The history comes through the chat, and only once the page is opened. */
@@ -2037,9 +2117,7 @@ function connectToChat(root) {
     const next = JSON.stringify([night, full(), context.availableDisplayModes, can, data]);
     if (next === drawn) return;
     drawn = next;
-    const act = can.message
-      ? (say) => tryTo('ui/message', { role: 'user', content: [{ type: 'text', text: say }] })
-      : undefined;
+    const act = can.message ? send : undefined;
     draw(root, data, { mode: full() ? 'page' : 'card', night, act, past: history(), ...second() });
   }
   function result(value) {
