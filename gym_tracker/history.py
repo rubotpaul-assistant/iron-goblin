@@ -42,6 +42,9 @@ def history(sets: Sequence[LiftSet]) -> dict[str, Any]:
         "series": [
             _series(index, lift) for index, lift in enumerate(list(lifts.values())[:_MOST_LIFTS])
         ],
+        # Only the newest lifts are drawn, so the page counts workouts and lifts from these.
+        "lifts": len(lifts),
+        "days": sorted({performed.day for performed in sets}),
     }
 
 

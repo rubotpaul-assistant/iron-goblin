@@ -37,7 +37,7 @@ from gym_tracker.service import GymService, LiftSet, PriorStrengthResult, Workou
 
 # The page is built in Geoffe-Ga/geoffe-gallinger (workshop-dashboard/). Copy a new
 # build here and update this hash together; don't edit the copy.
-PAGE_SHA256 = "9fae018929c341a2fabf4a02f284f8ec6d40305fc9ad82144b97863f2daad4fa"
+PAGE_SHA256 = "297d7c94d38494f124e54d3125d7ae135757e5fa7d877f0a7739401b8bc6d357"
 ORIGIN = "https://mcp.example.test"
 ENDPOINT = f"{ORIGIN}/workshop/iron-goblin/mcp"
 ACCOUNT = "e1983ba3-3de2-4822-ba81-a63c5ec74ec0"
@@ -408,6 +408,8 @@ def test_history_draws_the_heaviest_set_of_each_day() -> None:
                 "points": [("2026-08-16", 40)],
             },
         ],
+        "lifts": 2,
+        "days": ["2026-08-02", "2026-08-16"],
     }
 
 
@@ -431,6 +433,13 @@ def test_a_lift_in_both_units_keeps_the_newest_one() -> None:
 def test_a_unit_that_cannot_be_converted_is_left_out() -> None:
     sets = [lift_set(1, "b", 100), lift_set(1, "a", 6, unit="plates")]
     assert history(sets)["series"][0]["points"] == [("b", 100)]
+
+
+def test_history_counts_the_workouts_of_the_lifts_it_leaves_out() -> None:
+    data = history([lift_set(number, f"2026-08-{number:02}", 50) for number in range(20, 0, -1)])
+    assert len(data["series"]) == 12
+    assert data["lifts"] == 20
+    assert data["days"] == [f"2026-08-{number:02}" for number in range(1, 21)]
 
 
 def test_history_keeps_the_twelve_newest_lifts() -> None:
@@ -514,6 +523,8 @@ async def test_history_is_empty_for_a_new_account(service: GymService, owner_id:
             "goblin": "iron",
             "kind": "lines",
             "series": [],
+            "lifts": 0,
+            "days": [],
         }
     assert contents(service) == before
 
