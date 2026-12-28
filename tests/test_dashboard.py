@@ -37,7 +37,7 @@ from gym_tracker.service import GymService, LiftSet, PriorStrengthResult, Workou
 
 # The page is built in Geoffe-Ga/geoffe-gallinger (workshop-dashboard/). Copy a new
 # build here and update this hash together; don't edit the copy.
-PAGE_SHA256 = "9fae018929c341a2fabf4a02f284f8ec6d40305fc9ad82144b97863f2daad4fa"
+PAGE_SHA256 = "4ef94f19ae7837a6e775f34af493ef01b1efdd92de335dba36460156f4ea3c81"
 ORIGIN = "https://mcp.example.test"
 ENDPOINT = f"{ORIGIN}/workshop/iron-goblin/mcp"
 ACCOUNT = "e1983ba3-3de2-4822-ba81-a63c5ec74ec0"
@@ -85,8 +85,32 @@ def test_a_workout_in_progress() -> None:
         ],
         "action": RECORD,
         "link": LINK,
+        "lift": {
+            "name": "Shoulder press",
+            "weight": 40,
+            "unit": "lb",
+            "workout_id": 0,
+            "prescription_id": 0,
+            "exercise_id": 0,
+        },
     }
     assert summary(data) == (f"2 of 3 lifts done. Shoulder press is next. Dashboard: {LINK}")
+
+
+def test_the_next_lift_carries_what_recording_it_needs(service: GymService) -> None:
+    seed(service, 1)
+    service.begin_workout(scheduled=True)
+    workout = service.active_scheduled_workout(1)
+    assert workout is not None
+    first = next(entry for entry in workout["prescriptions"] if entry["status"] == "prescribed")
+    lift_drawn = dashboard(service.active_scheduled_lifts(1))["lift"]
+    assert lift_drawn["name"] == service.active_scheduled_lifts(1)[0].name
+    assert (lift_drawn["workout_id"], lift_drawn["prescription_id"], lift_drawn["exercise_id"]) == (
+        workout["workout_id"],
+        first["prescription_id"],
+        first["exercise_id"],
+    )
+    assert "lift" not in dashboard([lift("Dip", "completed", 0)])
 
 
 def test_no_workout() -> None:
@@ -408,6 +432,8 @@ def test_history_draws_the_heaviest_set_of_each_day() -> None:
                 "points": [("2026-08-16", 40)],
             },
         ],
+        "lifts": 2,
+        "days": ["2026-08-02", "2026-08-16"],
     }
 
 
@@ -431,6 +457,13 @@ def test_a_lift_in_both_units_keeps_the_newest_one() -> None:
 def test_a_unit_that_cannot_be_converted_is_left_out() -> None:
     sets = [lift_set(1, "b", 100), lift_set(1, "a", 6, unit="plates")]
     assert history(sets)["series"][0]["points"] == [("b", 100)]
+
+
+def test_history_counts_the_workouts_of_the_lifts_it_leaves_out() -> None:
+    data = history([lift_set(number, f"2026-08-{number:02}", 50) for number in range(20, 0, -1)])
+    assert len(data["series"]) == 12
+    assert data["lifts"] == 20
+    assert data["days"] == [f"2026-08-{number:02}" for number in range(1, 21)]
 
 
 def test_history_keeps_the_twelve_newest_lifts() -> None:
@@ -514,6 +547,8 @@ async def test_history_is_empty_for_a_new_account(service: GymService, owner_id:
             "goblin": "iron",
             "kind": "lines",
             "series": [],
+            "lifts": 0,
+            "days": [],
         }
     assert contents(service) == before
 
