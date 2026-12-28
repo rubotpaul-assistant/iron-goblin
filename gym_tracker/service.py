@@ -133,12 +133,18 @@ class PerformedWorkout:
 
 @dataclass(frozen=True)
 class WorkoutLift:
-    """One lift in the active workout, with the weight performed or prescribed."""
+    """One lift in the active workout, with the weight performed or prescribed.
+
+    The IDs are what recording its result needs.
+    """
 
     name: str
     status: str
     weight: float | None
     unit: str
+    workout_id: int = 0
+    prescription_id: int = 0
+    exercise_id: int = 0
 
 
 @dataclass(frozen=True)
@@ -967,7 +973,7 @@ class GymService:
         with self.database.connect() as connection:
             connection.execute("BEGIN")
             rows = connection.execute(
-                """SELECT wx.workout_session_id,wx.exercise_id,wx.status,wx.unit,
+                """SELECT wx.id,wx.workout_session_id,wx.exercise_id,wx.status,wx.unit,
                 e.canonical_name,COALESCE((SELECT s.weight FROM sets s
                  WHERE s.workout_exercise_id=wx.id ORDER BY s.set_number DESC LIMIT 1),
                  wx.prescribed_weight) AS weight
@@ -984,7 +990,17 @@ class GymService:
                     weight, _ = self._prior_prescription(
                         connection, row["workout_session_id"], row["exercise_id"]
                     )
-                lifts.append(WorkoutLift(row["canonical_name"], row["status"], weight, row["unit"]))
+                lifts.append(
+                    WorkoutLift(
+                        row["canonical_name"],
+                        row["status"],
+                        weight,
+                        row["unit"],
+                        workout_id=row["workout_session_id"],
+                        prescription_id=row["id"],
+                        exercise_id=row["exercise_id"],
+                    )
+                )
             return tuple(lifts)
 
     def record_scheduled_result(

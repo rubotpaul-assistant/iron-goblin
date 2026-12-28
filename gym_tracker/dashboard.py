@@ -5,6 +5,7 @@ in Geoffe-Ga/geoffe-gallinger. Change it there, then copy it here.
 """
 
 from collections.abc import Sequence
+from dataclasses import asdict
 from importlib.resources import files
 from typing import Any
 
@@ -71,6 +72,8 @@ def dashboard(lifts: Sequence[WorkoutLift]) -> dict[str, Any]:
         ],
         "action": action,
         "link": LINK,
+        # What the card's form needs to record the next lift.
+        **({} if upcoming is None else {"lift": _next_lift(lifts[upcoming])}),
     }
 
 
@@ -79,6 +82,11 @@ def summary(data: dict[str, Any]) -> str:
     main = data["main"]
     count = f"{main['value']} {main['label']}. " if main else ""
     return f"{count}{data['line']}. Dashboard: {LINK}"
+
+
+def _next_lift(lift: WorkoutLift) -> dict[str, Any]:
+    """Return the next lift whole, without its state."""
+    return {key: value for key, value in asdict(lift).items() if key != "status"}
 
 
 def _weight(lift: WorkoutLift) -> str:

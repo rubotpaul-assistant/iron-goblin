@@ -85,8 +85,32 @@ def test_a_workout_in_progress() -> None:
         ],
         "action": RECORD,
         "link": LINK,
+        "lift": {
+            "name": "Shoulder press",
+            "weight": 40,
+            "unit": "lb",
+            "workout_id": 0,
+            "prescription_id": 0,
+            "exercise_id": 0,
+        },
     }
     assert summary(data) == (f"2 of 3 lifts done. Shoulder press is next. Dashboard: {LINK}")
+
+
+def test_the_next_lift_carries_what_recording_it_needs(service: GymService) -> None:
+    seed(service, 1)
+    service.begin_workout(scheduled=True)
+    workout = service.active_scheduled_workout(1)
+    assert workout is not None
+    first = next(entry for entry in workout["prescriptions"] if entry["status"] == "prescribed")
+    lift_drawn = dashboard(service.active_scheduled_lifts(1))["lift"]
+    assert lift_drawn["name"] == service.active_scheduled_lifts(1)[0].name
+    assert (lift_drawn["workout_id"], lift_drawn["prescription_id"], lift_drawn["exercise_id"]) == (
+        workout["workout_id"],
+        first["prescription_id"],
+        first["exercise_id"],
+    )
+    assert "lift" not in dashboard([lift("Dip", "completed", 0)])
 
 
 def test_no_workout() -> None:
