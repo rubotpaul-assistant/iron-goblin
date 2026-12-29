@@ -43,6 +43,28 @@ transport with synthetic authorization. Full equipment onboarding, prior
 workouts, self-service edits, hosted recovery and all four real connector
 results are still required for release.
 
+## Workouts Iron didn't plan
+
+`iron_goblin_log_unplanned_workout` is always available and needs write
+permission. It saves one finished workout, such as push-ups at home, with 1 to
+20 exercises and 1 to 20 sets each. The day defaults to today in the account's
+time zone, and an earlier day can be given.
+
+- **Names:** "push ups", "pushups" and "Push-Up" are the same exercise, and so
+  are "air squats" and "Bodyweight Squat". Any other name fails with
+  `UNKNOWN_EXERCISE` and the account's exercise names, for the assistant to pick
+  from. `new_exercise` adds one that isn't there, and Iron can plan it later.
+- **Weights:** a set with no weight counts as bodyweight, but only for a
+  bodyweight exercise. Any weight is accepted, even one the exercise's equipment
+  lacks, because it was lifted somewhere.
+- **Retries:** the same key returns the first answer. A new key with sets already
+  recorded for that exercise and day fails with `POSSIBLE_DUPLICATE` and saves
+  nothing, unless `repeat_confirmed` is true.
+- **The plan:** the workout is stored as `manual`, `mixed` and `completed`. The
+  active workout, its prescriptions and the horizontal and vertical cycle don't
+  change. The sets count as the exercise's latest result when a later workout is
+  planned, as logged and loaded ones do.
+
 ## Loading earlier workouts
 
 An account holder can bring workouts exported from another Iron Goblin store
