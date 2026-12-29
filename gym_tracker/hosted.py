@@ -1,5 +1,6 @@
 """Private Iron MCP process for the Creekmasons staging pilot."""
 
+import json
 import os
 import socket
 from collections.abc import AsyncIterator, Callable
@@ -11,7 +12,7 @@ from pathlib import Path
 from sqlite3 import Error as SQLiteError
 from typing import Annotated, Any, Literal, cast
 from urllib.parse import urlsplit
-from uuid import UUID
+from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
@@ -68,10 +69,22 @@ from gym_tracker.service import (
     WorkoutRecordNotFound,
     WorkoutStateConflict,
 )
+from gym_tracker.strength_replay import (
+    IdempotencyKeyReused,
+    RecordedResponse,
+    record_unplanned_workout_with_replay,
+)
 from gym_tracker.tracer_auth import TracerAccessDenied, WorkoutScope
 from gym_tracker.tracer_http import TracerHTTP
-from gym_tracker.tracer_mcp import TracerMCP, forward_wsgi, make_tools
+from gym_tracker.tracer_mcp import RECORD_TOOL, TracerMCP, forward_wsgi, make_tools
+from gym_tracker.unplanned_workout import (
+    PossibleDuplicate,
+    UnknownExercise,
+    UnplannedExercise,
+    UnplannedWorkout,
+)
 
+UNPLANNED_TOOL = "iron_goblin_log_unplanned_workout"
 SAMPLE_TOOL = "iron_goblin_stage_sample_workout"
 HISTORY_IMPORT_TOOL = "iron_goblin_import_history_workout"
 EQUIPMENT_TOOL = "iron_goblin_set_exercise_equipment"
@@ -201,6 +214,93 @@ class WeightCorrectionInput(_ImportModel):
         )
 
 
+class UnplannedSetInput(_ImportModel):
+    reps: StrictInt = Field(ge=0, le=1000)
+    weight: StrictStr | None = Field(
+        default=None,
+        pattern=_LOAD_PATTERN,
+        description="The weight as a decimal string, such as 22.5. Leave it out for bodyweight.",
+    )
+
+
+class NewExerciseInput(_ImportModel):
+    category: Category
+    orientation: Orientation = Field(description="The direction of the push or pull.")
+    equipment_type: Literal[
+        "bodyweight", "barbell", "dumbbell", "kettlebell", "machine", "cable", "band", "other"
+    ]
+
+
+class UnplannedExerciseInput(_ImportModel):
+    name: StrictStr = Field(
+        min_length=1,
+        max_length=100,
+        description="The exercise in the person's own words, such as push-ups or air squats.",
+    )
+    sets: list[UnplannedSetInput] = Field(
+        min_length=1, max_length=20, description="Every set, in the order it was done."
+    )
+    unit: Literal["lb", "kg"] | None = Field(
+        default=None, description="Needed when any set has a weight."
+    )
+    reps_left: StrictInt | None = Field(
+        default=None,
+        ge=0,
+        le=3,
+        description="How many more reps the person could have done on the last set. 3 means "
+        "three or more. Leave it out if they didn't say.",
+    )
+    new_exercise: NewExerciseInput | None = Field(
+        default=None,
+        description="Only after UNKNOWN_EXERCISE, when none of the known exercises is the one "
+        "they did. It adds the exercise to those Iron can plan.",
+    )
+
+
+class UnplannedWorkoutInput(_ImportModel):
+    idempotency_key: StrictStr = Field(
+        pattern=r"^[!-~]{1,128}$",
+        description="A new key for each workout. Send the same key again on a retry.",
+    )
+    exercises: list[UnplannedExerciseInput] = Field(
+        min_length=1, max_length=20, description="Each exercise once, with all of its sets."
+    )
+    workout_date: date | None = Field(
+        default=None, description="The day it was done. Leave it out for today."
+    )
+    notes: StrictStr = Field(default="", max_length=2000)
+    repeat_confirmed: StrictBool = Field(
+        default=False,
+        description="True only after POSSIBLE_DUPLICATE, when the person says they did the same "
+        "sets twice that day.",
+    )
+
+    def to_workout(self) -> UnplannedWorkout:
+        return UnplannedWorkout(
+            tuple(
+                UnplannedExercise(
+                    exercise.name,
+                    tuple(
+                        (entry.reps, None if entry.weight is None else Decimal(entry.weight))
+                        for entry in exercise.sets
+                    ),
+                    exercise.unit,
+                    exercise.reps_left,
+                    None
+                    if exercise.new_exercise is None
+                    else ExerciseClass(
+                        exercise.new_exercise.category,
+                        exercise.new_exercise.orientation,
+                        exercise.new_exercise.equipment_type,
+                    ),
+                )
+                for exercise in self.exercises
+            ),
+            self.workout_date,
+            self.notes,
+        )
+
+
 class DecisionError(Exception):
     def __init__(self, status: int, code: str) -> None:
         super().__init__(code)
@@ -255,6 +355,20 @@ class AuthorizedOwner:
                 owner_id=self.owner_id,
             )
         return self.service.begin_workout(scheduled=True, owner_id=self.owner_id)
+
+    def log_unplanned(self, request: UnplannedWorkoutInput) -> RecordedResponse:
+        """Record a workout that Iron didn't plan. A retry with its key changes nothing."""
+        self.context(None, WorkoutScope.WRITE)
+        return record_unplanned_workout_with_replay(
+            self.service,
+            self.owner_id,
+            request.to_workout(),
+            request.idempotency_key,
+            uuid4(),
+            time_zone=self.time_zone,
+            now=self.now(),
+            repeat_confirmed=request.repeat_confirmed,
+        )
 
     def import_history(self, request: ImportHistoryInput) -> dict[str, Any]:
         """Write one earlier workout for this account. A rerun returns the first write."""
@@ -340,9 +454,40 @@ class HostedAuthorizer:
         return AuthorizedOwner(self.service, int(owner["id"]), zone, frozenset(account.scopes))
 
 
-def _tool_error(code: str) -> types.CallToolResult:
+def _tool_error(code: str, **details: object) -> types.CallToolResult:
     return types.CallToolResult(
-        content=[], structuredContent={"error": {"code": code}}, isError=True
+        content=[], structuredContent={"error": {"code": code, **details}}, isError=True
+    )
+
+
+def _log_unplanned(owner: AuthorizedOwner, arguments: dict[str, Any]) -> types.CallToolResult:
+    """Record an unplanned workout, or say what the assistant has to settle first."""
+    try:
+        response = owner.log_unplanned(UnplannedWorkoutInput.model_validate(arguments))
+    except TracerAccessDenied:
+        return _tool_error("INSUFFICIENT_SCOPE")
+    except ValidationError as exc:
+        problem = exc.errors(include_input=False, include_url=False)[0]
+        place = ".".join(map(str, problem["loc"]))
+        return _tool_error("INVALID_INPUT", detail=f"{place}: {problem['msg']}")
+    except UnknownExercise as exc:
+        return _tool_error("UNKNOWN_EXERCISE", exercise=exc.name, known_exercises=list(exc.known))
+    except PossibleDuplicate as exc:
+        return _tool_error(
+            "POSSIBLE_DUPLICATE",
+            exercises=list(exc.exercises),
+            local_date=exc.local_date.isoformat(),
+        )
+    except IdempotencyKeyReused:
+        return _tool_error("IDEMPOTENCY_KEY_REUSED")
+    except GymError as exc:
+        return _tool_error("INVALID_INPUT", detail=str(exc))
+    except SQLiteError:
+        return _tool_error("UNAVAILABLE")
+    return types.CallToolResult(
+        content=[types.TextContent(type="text", text=response.body)],
+        structuredContent=json.loads(response.body),
+        isError=response.status >= 400,
     )
 
 
@@ -362,6 +507,24 @@ def create_hosted_app(
         "Iron Goblin", instructions=INSTRUCTIONS, website_url=WEBSITE_URL, icons=ICONS
     )
     tools = [types.Tool.model_validate(tool) for tool in [*make_tools(openapi), TOOL, HISTORY]]
+    tools.append(
+        types.Tool(
+            name=UNPLANNED_TOOL,
+            title="Log a workout Iron didn't plan",
+            description="Save a workout the person says they already did that isn't the active "
+            "planned workout, such as push-ups at home or a session they made up at the gym. "
+            f"For a lift in the active workout, use {RECORD_TOOL} instead. Send the whole "
+            "workout in one call and use only what they told you. Don't guess a missing weight: "
+            "ask. The active workout and its schedule stay as they are, and these sets count "
+            "like any others when Iron plans a later weight. On UNKNOWN_EXERCISE, pick the "
+            "matching name from known_exercises and send again, and ask when two could match. On "
+            "POSSIBLE_DUPLICATE, nothing was saved: tell them it's already recorded.",
+            inputSchema=UnplannedWorkoutInput.model_json_schema(),
+            annotations=types.ToolAnnotations(
+                readOnlyHint=False, destructiveHint=False, idempotentHint=True
+            ),
+        )
+    )
     if sample_enabled:
         tools.append(
             types.Tool(
@@ -443,6 +606,8 @@ def create_hosted_app(
                 content=[types.TextContent(type="text", text=describe(shown))],
                 structuredContent=shown,
             )
+        if name == UNPLANNED_TOOL:
+            return await run_in_threadpool(_log_unplanned, owner, arguments)
         if name == SAMPLE_TOOL and sample_enabled:
             if arguments.keys() != {"confirmed"} or arguments["confirmed"] is not True:
                 return _tool_error("CONFIRMATION_REQUIRED")
@@ -627,8 +792,6 @@ def create_hosted_app(
 
 
 def main() -> None:
-    import json
-
     os.umask(0o077)
     path = Path(os.environ["IRON_DATABASE_PATH"])
     issuer = os.environ["CLERK_ISSUER"]

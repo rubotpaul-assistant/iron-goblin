@@ -24,6 +24,11 @@ from gym_tracker.service import (
     ScheduledStrengthResult,
     StrengthDateCorrection,
 )
+from gym_tracker.unplanned_workout import (
+    UnplannedWorkout,
+    record_unplanned_workout,
+    validate_unplanned_workout,
+)
 
 OPERATION = "record_scheduled_strength_result"
 CLIENT_KEY = re.compile(r"[!-~]{1,128}")
@@ -92,6 +97,49 @@ def record_prior_workout_with_replay(
     )
     return _commit_strength_write(
         service, owner_id, "record_prior_strength_workout", client_key, request_id, canonical, write
+    )
+
+
+def record_unplanned_workout_with_replay(
+    service: GymService,
+    owner_id: int,
+    workout: UnplannedWorkout,
+    client_key: str,
+    request_id: UUID,
+    *,
+    time_zone: ZoneInfo,
+    now: datetime | None = None,
+    repeat_confirmed: bool = False,
+) -> RecordedResponse:
+    """Record a workout Iron didn't plan, and replay it by key, even on a later day."""
+    validate_unplanned_workout(workout)
+    canonical = (
+        workout.local_date.isoformat() if workout.local_date else None,
+        workout.notes,
+        [
+            (
+                exercise.name,
+                [
+                    (reps, None if weight is None else _canonical_load(weight))
+                    for reps, weight in exercise.sets
+                ],
+                exercise.unit,
+                exercise.reps_left,
+                asdict(exercise.new_exercise) if exercise.new_exercise else None,
+            )
+            for exercise in workout.exercises
+        ],
+    )
+    write = partial(
+        record_unplanned_workout,
+        owner_id=owner_id,
+        workout=workout,
+        time_zone=time_zone,
+        now=now,
+        repeat_confirmed=repeat_confirmed,
+    )
+    return _commit_strength_write(
+        service, owner_id, "record_unplanned_workout", client_key, request_id, canonical, write
     )
 
 

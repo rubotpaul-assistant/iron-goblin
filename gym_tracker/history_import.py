@@ -234,12 +234,12 @@ def import_history_workout(
     request = str(request_id or uuid4())
     created: list[str] = []
     try:
-        workout_id = _insert_workout(connection, owner_id, workout)
+        workout_id = insert_workout(connection, owner_id, workout)
         for sequence, exercise in enumerate(workout.exercises, start=1):
             exercise_id, new_name = _resolve_exercise(connection, owner_id, exercise)
             if new_name is not None:
                 created.append(new_name)
-            prescription_id = _insert_exercise(
+            prescription_id = insert_exercise(
                 connection, workout_id, exercise_id, sequence, exercise, time_zone
             )
             connection.execute(
@@ -320,7 +320,8 @@ def import_history(
     }
 
 
-def _insert_workout(connection: sqlite3.Connection, owner_id: int, workout: HistoryWorkout) -> int:
+def insert_workout(connection: sqlite3.Connection, owner_id: int, workout: HistoryWorkout) -> int:
+    """Add a workout without its exercises, and return its ID."""
     cursor = connection.execute(
         """INSERT INTO workout_sessions(
         started_at,completed_at,local_date,source,orientation,status,notes,user_id)
@@ -362,24 +363,35 @@ def _resolve_exercise(
         if row["default_unit"] != exercise.sets[0].unit:
             raise GymError(f"{exercise.name} is recorded in {row['default_unit']}")
         return int(row["id"]), None
-    name = exercise.name.title() if exercise.name == exercise.name.lower() else exercise.name
+    return add_exercise(connection, owner_id, exercise.name, expected, exercise.sets[0].unit)
+
+
+def add_exercise(
+    connection: sqlite3.Connection,
+    owner_id: int,
+    name: str,
+    classification: ExerciseClass,
+    unit: str,
+) -> tuple[int, str]:
+    """Add an exercise to the owner's catalog, and return its ID and stored name."""
+    name = name.title() if name == name.lower() else name
     cursor = connection.execute(
         """INSERT INTO exercises(
         canonical_name,category,orientation,equipment_type,default_unit,owner_id)
         VALUES(?,?,?,?,?,?)""",
         (
             name,
-            expected.category.value,
-            expected.orientation.value,
-            expected.equipment_type.strip(),
-            exercise.sets[0].unit,
+            classification.category.value,
+            classification.orientation.value,
+            classification.equipment_type.strip(),
+            unit,
             owner_id,
         ),
     )
     return int(cursor.lastrowid or 0), name
 
 
-def _insert_exercise(
+def insert_exercise(
     connection: sqlite3.Connection,
     workout_id: int,
     exercise_id: int,
@@ -387,6 +399,7 @@ def _insert_exercise(
     exercise: HistoryExercise,
     time_zone: ZoneInfo,
 ) -> int:
+    """Add one performed exercise and its sets to a workout, and return its prescription ID."""
     cursor = connection.execute(
         """INSERT INTO workout_exercises(
         workout_session_id,exercise_id,unit,sequence,status,performed_local_date,

@@ -13,6 +13,7 @@ INSTRUCTIONS = (
     "Iron Goblin holds the signed-in account's strength training: the active workout with its "
     "prescribed exercises, and the history of what was performed. Read the active workout first; "
     "it carries the IDs that recording a result needs. "
+    "Save a workout Iron didn't plan with iron_goblin_log_unplanned_workout. "
     "iron_goblin_show_dashboard draws the current workout as a card."
 )
 _PNG = (
