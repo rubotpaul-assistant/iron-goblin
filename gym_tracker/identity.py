@@ -11,8 +11,10 @@ from mcp.types import Icon
 WEBSITE_URL = "https://geoffe-gallinger.com/workshop/iron-goblin/"
 INSTRUCTIONS = (
     "Iron Goblin holds the signed-in account's strength training: the active workout with its "
-    "prescribed exercises, and the history of what was performed. Read the active workout first; "
-    "it carries the IDs that recording a result needs. "
+    "prescribed exercises, and the history of what was performed. Before recording a lift, read "
+    "the workout with iron_goblin_get_workout_options: it names the lifts and carries the IDs "
+    "that recording needs, and it plans the next horizontal and vertical workouts. "
+    "iron_goblin_line_up_workout makes one of the two the active workout. "
     "Save a workout Iron didn't plan with iron_goblin_log_unplanned_workout. "
     "iron_goblin_show_dashboard draws the current workout as a card."
 )

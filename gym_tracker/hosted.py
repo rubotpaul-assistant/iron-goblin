@@ -65,7 +65,9 @@ from gym_tracker.identity import ICONS, INSTRUCTIONS, WEBSITE_URL
 from gym_tracker.service import (
     GymError,
     GymService,
+    NoExercises,
     StrengthWeightCorrection,
+    WorkoutInProgress,
     WorkoutRecordNotFound,
     WorkoutStateConflict,
 )
@@ -85,6 +87,8 @@ from gym_tracker.unplanned_workout import (
 )
 
 UNPLANNED_TOOL = "iron_goblin_log_unplanned_workout"
+OPTIONS_TOOL = "iron_goblin_get_workout_options"
+LINE_UP_TOOL = "iron_goblin_line_up_workout"
 SAMPLE_TOOL = "iron_goblin_stage_sample_workout"
 HISTORY_IMPORT_TOOL = "iron_goblin_import_history_workout"
 EQUIPMENT_TOOL = "iron_goblin_set_exercise_equipment"
@@ -301,6 +305,19 @@ class UnplannedWorkoutInput(_ImportModel):
         )
 
 
+class LineUpInput(_ImportModel):
+    orientation: Orientation | None = Field(
+        default=None,
+        description="The option the person chose. Leave it out if they didn't choose: a workout "
+        "already lined up stays, or else the next one in the cycle is used.",
+    )
+    finish_current: StrictBool = Field(
+        default=False,
+        description="True only after WORKOUT_IN_PROGRESS, when the person says they're done with "
+        "that workout. Its recorded lifts are kept.",
+    )
+
+
 class DecisionError(Exception):
     def __init__(self, status: int, code: str) -> None:
         super().__init__(code)
@@ -355,6 +372,22 @@ class AuthorizedOwner:
                 owner_id=self.owner_id,
             )
         return self.service.begin_workout(scheduled=True, owner_id=self.owner_id)
+
+    def workout_options(self) -> dict[str, Any]:
+        """Plan both of this account's next workouts, and describe the current one."""
+        self.context(None, WorkoutScope.READ)
+        return self.service.workout_options(self.owner_id)
+
+    def line_up(self, request: LineUpInput) -> dict[str, Any]:
+        """Make one of the two planned workouts this account's current one."""
+        self.context(None, WorkoutScope.WRITE)
+        return self.service.line_up_workout(
+            self.owner_id,
+            request.orientation,
+            finish_current=request.finish_current,
+            now=self.now(),
+            time_zone=self.time_zone,
+        )
 
     def log_unplanned(self, request: UnplannedWorkoutInput) -> RecordedResponse:
         """Record a workout that Iron didn't plan. A retry with its key changes nothing."""
@@ -491,6 +524,38 @@ def _log_unplanned(owner: AuthorizedOwner, arguments: dict[str, Any]) -> types.C
     )
 
 
+def _plan_workout(
+    owner: AuthorizedOwner, name: str, arguments: dict[str, Any]
+) -> types.CallToolResult:
+    """Show the two planned workouts, or line one of them up."""
+    try:
+        if name == LINE_UP_TOOL:
+            planned = owner.line_up(LineUpInput.model_validate(arguments))
+        elif arguments:
+            return _tool_error("INVALID_INPUT")
+        else:
+            planned = owner.workout_options()
+    except TracerAccessDenied:
+        return _tool_error("INSUFFICIENT_SCOPE")
+    except ValidationError:
+        return _tool_error("INVALID_INPUT")
+    except WorkoutInProgress as exc:
+        return _tool_error(
+            "WORKOUT_IN_PROGRESS",
+            orientation=exc.orientation,
+            lifts_recorded=exc.done,
+            lifts=exc.total,
+        )
+    except NoExercises as exc:
+        return _tool_error("NO_EXERCISES", orientation=exc.orientation.value)
+    except SQLiteError:
+        return _tool_error("UNAVAILABLE")
+    return types.CallToolResult(
+        content=[types.TextContent(type="text", text=json.dumps(planned, separators=(",", ":")))],
+        structuredContent=planned,
+    )
+
+
 def create_hosted_app(
     authorizer: HostedAuthorizer,
     openapi: dict[str, Any],
@@ -520,6 +585,37 @@ def create_hosted_app(
             "matching name from known_exercises and send again, and ask when two could match. On "
             "POSSIBLE_DUPLICATE, nothing was saved: tell them it's already recorded.",
             inputSchema=UnplannedWorkoutInput.model_json_schema(),
+            annotations=types.ToolAnnotations(
+                readOnlyHint=False, destructiveHint=False, idempotentHint=True
+            ),
+        )
+    )
+    tools.append(
+        types.Tool(
+            name=OPTIONS_TOOL,
+            title="See both workout options",
+            description="Get the next horizontal and vertical workouts as Iron plans them, with "
+            "each lift's weight, sets and reps, and which one is next in the cycle. current is "
+            "the workout already lined up or under way, with the IDs that recording its lifts "
+            "needs. Call this when the person asks what their workout is or what they can choose "
+            "from. A null weight means Iron has no result to go by, so the person picks it. The "
+            "weights don't allow for time off.",
+            inputSchema={"type": "object", "properties": {}, "additionalProperties": False},
+            annotations=types.ToolAnnotations(readOnlyHint=True),
+        )
+    )
+    tools.append(
+        types.Tool(
+            name=LINE_UP_TOOL,
+            title="Line up a workout",
+            description="Make one of the two planned workouts the current one, so it shows on the "
+            "dashboard and its lifts can be recorded, today or on a later day. Call this when the "
+            "person asks to line up, plan, start or switch their workout. Until a lift is "
+            "recorded they can still switch to the other option, which this call also returns, "
+            "and the one they don't do has no effect on later workouts. A finished workout is "
+            "closed first. On WORKOUT_IN_PROGRESS nothing changed: ask whether they're done with "
+            "that workout.",
+            inputSchema=LineUpInput.model_json_schema(),
             annotations=types.ToolAnnotations(
                 readOnlyHint=False, destructiveHint=False, idempotentHint=True
             ),
@@ -608,6 +704,8 @@ def create_hosted_app(
             )
         if name == UNPLANNED_TOOL:
             return await run_in_threadpool(_log_unplanned, owner, arguments)
+        if name in {OPTIONS_TOOL, LINE_UP_TOOL}:
+            return await run_in_threadpool(_plan_workout, owner, name, arguments)
         if name == SAMPLE_TOOL and sample_enabled:
             if arguments.keys() != {"confirmed"} or arguments["confirmed"] is not True:
                 return _tool_error("CONFIRMATION_REQUIRED")

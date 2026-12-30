@@ -43,6 +43,29 @@ transport with synthetic authorization. Full equipment onboarding, prior
 workouts, self-service edits, hosted recovery and all four real connector
 results are still required for release.
 
+## Lining up a planned workout
+
+Two tools are always available. `iron_goblin_get_workout_options` needs read
+permission and returns the next horizontal and vertical workouts as the planner
+picks them, which one is next in the cycle, and the current workout with the
+names, weights and IDs that recording needs. `iron_goblin_line_up_workout` needs
+write permission and makes one of the two the active workout, which the dashboard
+shows. An account still has one active workout at a time.
+
+- **The option not done:** it's planned on request and never stored. Until a lift
+  is recorded, lining up the other orientation replaces the workout, so only a
+  workout that was started moves the cycle.
+- **A later day:** the workout waits until its lifts are recorded, and each result
+  keeps the day it was performed. The first result also resets the workout's start
+  time, so later weights treat it as newer than anything done while it waited. The
+  weights are the ones planned when it was lined up.
+- **After a workout:** lining up the next one closes a finished workout as
+  `completed`. One with lifts still to do fails with `WORKOUT_IN_PROGRESS`, and
+  `finish_current` closes it as `partial`.
+- **Same day:** an account has one scheduled workout a day, so the next one gets
+  the first free day. That date is only a label.
+- **Time off:** the planner steps from each lift's latest result, however old.
+
 ## Workouts Iron didn't plan
 
 `iron_goblin_log_unplanned_workout` is always available and needs write
