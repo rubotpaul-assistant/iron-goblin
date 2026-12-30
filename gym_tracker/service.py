@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from itertools import pairwise
 from math import isfinite
@@ -79,6 +79,24 @@ class WorkoutStateConflict(GymError):
     """The owned workout or prescription changed since discovery."""
 
 
+class WorkoutInProgress(GymError):
+    """The active workout has some lifts recorded and some still to do."""
+
+    def __init__(self, orientation: str, done: int, total: int) -> None:
+        super().__init__(f"the {orientation} workout has {done} of {total} lifts recorded")
+        self.orientation = orientation
+        self.done = done
+        self.total = total
+
+
+class NoExercises(GymError):
+    """The account has no available exercise in this orientation."""
+
+    def __init__(self, orientation: Orientation) -> None:
+        super().__init__(f"no {orientation.value} exercises to plan")
+        self.orientation = orientation
+
+
 @dataclass(frozen=True)
 class ScheduledStrengthResult:
     workout_id: int
@@ -145,6 +163,22 @@ class WorkoutLift:
     workout_id: int = 0
     prescription_id: int = 0
     exercise_id: int = 0
+
+
+@dataclass(frozen=True)
+class _ActiveWorkout:
+    workout_id: int
+    orientation: str
+    source: str
+    lifts: int
+    recorded: int
+    untouched: bool
+
+    @property
+    def state(self) -> str:
+        if self.recorded == 0:
+            return "lined_up"
+        return "finished" if self.recorded == self.lifts else "in_progress"
 
 
 @dataclass(frozen=True)
@@ -740,17 +774,7 @@ class GymService:
                         and existing["local_date"] != local_date
                     ),
                 )
-            latest = connection.execute(
-                """SELECT orientation FROM workout_sessions
-                WHERE user_id=? AND orientation IN ('horizontal','vertical')
-                ORDER BY started_at DESC,id DESC LIMIT 1""",
-                (owner_id,),
-            ).fetchone()
-            orientation = (
-                Orientation.VERTICAL
-                if latest is None
-                else Orientation(latest["orientation"]).opposite()
-            )
+            orientation = self._next_orientation(connection, owner_id)
             try:
                 cursor = connection.execute(
                     """INSERT INTO workout_sessions(
@@ -770,6 +794,63 @@ class GymService:
             workout_id = int(cursor.lastrowid or 0)
             self._prescribe(connection, owner_id, workout_id, orientation)
             return self._workout_payload(connection, workout_id, duplicate=False)
+
+    def workout_options(self, owner_id: int) -> dict[str, Any]:
+        """Plan a horizontal and a vertical workout, and describe the active one."""
+        with self.database.connect() as connection:
+            connection.execute("BEGIN")
+            return self._workout_options(connection, owner_id)
+
+    def line_up_workout(
+        self,
+        owner_id: int,
+        orientation: Orientation | None = None,
+        *,
+        finish_current: bool = False,
+        now: datetime | None = None,
+        time_zone: ZoneInfo = PACIFIC,
+    ) -> dict[str, Any]:
+        """Make one planned workout the active one, to do today or on a later day.
+
+        A workout with nothing recorded gives way to the other orientation and leaves no
+        trace, so an option the person doesn't choose never moves the cycle. A finished
+        workout is closed first. One in progress is kept unless finish_current is set.
+        Without an orientation, a workout already lined up stays, or the cycle decides.
+        """
+        lined_up_at = (now or datetime.now(tz=time_zone)).astimezone(time_zone)
+        with self.database.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            active = self._active_workout(connection, owner_id)
+            if active is not None:
+                if (
+                    active.state == "lined_up"
+                    and active.source == "scheduled"
+                    and orientation in {None, active.orientation}
+                ):
+                    return self._workout_options(connection, owner_id)
+                if active.state == "in_progress" and not finish_current:
+                    raise WorkoutInProgress(active.orientation, active.recorded, active.lifts)
+                if active.untouched:
+                    self._discard_untouched_workout(connection, active.workout_id)
+                else:
+                    self._close_workout(connection, active, lined_up_at)
+            chosen = orientation or self._next_orientation(connection, owner_id)
+            cursor = connection.execute(
+                """INSERT INTO workout_sessions(
+                started_at,local_date,source,orientation,status,user_id
+                ) VALUES(?,?,'scheduled',?,'active',?)""",
+                (
+                    lined_up_at.astimezone(PACIFIC).isoformat(),
+                    self._free_scheduled_day(connection, owner_id, lined_up_at.date()),
+                    chosen.value,
+                    owner_id,
+                ),
+            )
+            workout_id = int(cursor.lastrowid or 0)
+            if not self._prescribe(connection, owner_id, workout_id, chosen):
+                raise NoExercises(chosen)
+            connection.execute("UPDATE sync_state SET pending=1 WHERE singleton=1")
+            return self._workout_options(connection, owner_id)
 
     def log_bodyweight_workout(
         self,
@@ -903,7 +984,7 @@ class GymService:
             if prescribed["status"] == "completed" or already_logged is not None:
                 raise GymError("cannot substitute a category after results are logged")
             prescribed_weight, _ = self._prior_prescription(
-                connection, int(workout["id"]), exercise_id
+                connection, owner_id, exercise_id, int(workout["id"])
             )
             connection.execute(
                 """UPDATE workout_exercises SET exercise_id=?,prescribed_weight=?,unit=?
@@ -972,36 +1053,12 @@ class GymService:
         """
         with self.database.connect() as connection:
             connection.execute("BEGIN")
-            rows = connection.execute(
-                """SELECT wx.id,wx.workout_session_id,wx.exercise_id,wx.status,wx.unit,
-                e.canonical_name,COALESCE((SELECT s.weight FROM sets s
-                 WHERE s.workout_exercise_id=wx.id ORDER BY s.set_number DESC LIMIT 1),
-                 wx.prescribed_weight) AS weight
-                FROM workout_exercises wx JOIN workout_sessions ws ON ws.id=wx.workout_session_id
-                JOIN exercises e ON e.id=wx.exercise_id
-                WHERE ws.user_id=? AND ws.source='scheduled' AND ws.status='active'
-                AND wx.status<>'deleted' ORDER BY wx.sequence""",
+            workout = connection.execute(
+                """SELECT id FROM workout_sessions
+                WHERE user_id=? AND source='scheduled' AND status='active'""",
                 (owner_id,),
-            ).fetchall()
-            lifts = []
-            for row in rows:
-                weight = row["weight"]
-                if weight is None:
-                    weight, _ = self._prior_prescription(
-                        connection, row["workout_session_id"], row["exercise_id"]
-                    )
-                lifts.append(
-                    WorkoutLift(
-                        row["canonical_name"],
-                        row["status"],
-                        weight,
-                        row["unit"],
-                        workout_id=row["workout_session_id"],
-                        prescription_id=row["id"],
-                        exercise_id=row["exercise_id"],
-                    )
-                )
-            return tuple(lifts)
+            ).fetchone()
+            return () if workout is None else self._lifts(connection, owner_id, workout["id"])
 
     def record_scheduled_result(
         self,
@@ -1023,7 +1080,10 @@ class GymService:
         prescription = connection.execute(
             """SELECT wx.id,wx.exercise_id,wx.unit,wx.status,e.canonical_name,
             ws.status AS workout_status,
-            EXISTS(SELECT 1 FROM sets s WHERE s.workout_exercise_id=wx.id) AS has_sets
+            EXISTS(SELECT 1 FROM sets s WHERE s.workout_exercise_id=wx.id) AS has_sets,
+            NOT EXISTS(SELECT 1 FROM sets s JOIN workout_exercises other
+             ON other.id=s.workout_exercise_id
+             WHERE other.workout_session_id=ws.id) AS is_first_result
             FROM workout_exercises wx JOIN workout_sessions ws
             ON ws.id=wx.workout_session_id JOIN exercises e ON e.id=wx.exercise_id
             WHERE ws.id=? AND ws.user_id=? AND ws.deleted_at IS NULL
@@ -1041,7 +1101,10 @@ class GymService:
             raise WorkoutStateConflict("workout or prescription has changed")
         if result.unit != prescription["unit"]:
             raise GymError("weight unit must match the prescription")
-        performed = self._strength_event(now, time_zone)
+        recorded_at = now or datetime.now(tz=time_zone)
+        # Start times are compared as text, so every workout stores them in one zone.
+        started_at = recorded_at.astimezone(PACIFIC).isoformat()
+        performed = self._strength_event(recorded_at, time_zone)
         payload = self._store_strength_result(
             connection,
             prescription,
@@ -1050,6 +1113,13 @@ class GymService:
             result.unit,
             performed,
         )
+        if prescription["is_first_result"]:
+            # A workout can be lined up days ahead. It starts with its first result, so later
+            # plans see it after anything done in between.
+            connection.execute(
+                "UPDATE workout_sessions SET started_at=? WHERE id=?",
+                (started_at, result.workout_id),
+            )
         return payload | {
             "workout_id": result.workout_id,
             "prescription_id": result.prescription_id,
@@ -1913,16 +1983,194 @@ class GymService:
             )
         return None
 
-    def _prescribe(
+    @staticmethod
+    def _next_orientation(
+        connection: sqlite3.Connection, owner_id: int, ignoring: int | None = None
+    ) -> Orientation:
+        """Return the opposite of the latest planned workout, leaving one out if asked."""
+        latest = connection.execute(
+            """SELECT orientation FROM workout_sessions
+            WHERE user_id=? AND orientation IN ('horizontal','vertical') AND id IS NOT ?
+            ORDER BY started_at DESC,id DESC LIMIT 1""",
+            (owner_id, ignoring),
+        ).fetchone()
+        if latest is None:
+            return Orientation.VERTICAL
+        return Orientation(latest["orientation"]).opposite()
+
+    @staticmethod
+    def _free_scheduled_day(connection: sqlite3.Connection, owner_id: int, first: date) -> str:
+        """Return the first day from this one on without a scheduled workout.
+
+        An account has one scheduled workout a day, so the next one lined up after today's
+        is for tomorrow. A result keeps the day it was performed either way.
+        """
+        taken = {
+            row["local_date"]
+            for row in connection.execute(
+                """SELECT local_date FROM workout_sessions
+                WHERE user_id=? AND source='scheduled' AND local_date>=?""",
+                (owner_id, first.isoformat()),
+            )
+        }
+        day = first
+        while day.isoformat() in taken:
+            day += timedelta(days=1)
+        return day.isoformat()
+
+    @staticmethod
+    def _active_workout(connection: sqlite3.Connection, owner_id: int) -> _ActiveWorkout | None:
+        row = connection.execute(
+            """SELECT ws.id,ws.orientation,ws.source,COUNT(wx.id) AS lifts,
+            COALESCE(SUM(wx.status='completed'),0) AS recorded,
+            COALESCE(SUM(wx.status<>'prescribed' OR wx.result_revision>0),0)=0 AS untouched
+            FROM workout_sessions ws LEFT JOIN workout_exercises wx ON wx.workout_session_id=ws.id
+            WHERE ws.user_id=? AND ws.status='active' GROUP BY ws.id""",
+            (owner_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return _ActiveWorkout(
+            row["id"],
+            row["orientation"],
+            row["source"],
+            row["lifts"],
+            row["recorded"],
+            bool(row["untouched"]),
+        )
+
+    @staticmethod
+    def _discard_untouched_workout(connection: sqlite3.Connection, workout_id: int) -> None:
+        """Remove a workout that never had a result, so nothing refers to it."""
+        connection.execute(
+            "DELETE FROM workout_exercises WHERE workout_session_id=?", (workout_id,)
+        )
+        connection.execute("DELETE FROM workout_sessions WHERE id=?", (workout_id,))
+
+    @staticmethod
+    def _close_workout(
+        connection: sqlite3.Connection, workout: _ActiveWorkout, closed_at: datetime
+    ) -> None:
+        """Close a started workout as completed, partial, or skipped if its results are gone."""
+        if workout.state == "finished":
+            connection.execute(
+                """UPDATE workout_sessions SET status='completed',completed_at=COALESCE((
+                 SELECT MAX(performed_at_utc) FROM workout_exercises
+                 WHERE workout_session_id=workout_sessions.id),?) WHERE id=?""",
+                (closed_at.isoformat(), workout.workout_id),
+            )
+            return
+        connection.execute(
+            "UPDATE workout_sessions SET status=? WHERE id=?",
+            ("partial" if workout.recorded else "skipped", workout.workout_id),
+        )
+
+    def _workout_options(self, connection: sqlite3.Connection, owner_id: int) -> dict[str, Any]:
+        active = self._active_workout(connection, owner_id)
+        lined_up = active if active is not None and active.state == "lined_up" else None
+        current: dict[str, Any] | None = None
+        stored: tuple[WorkoutLift, ...] = ()
+        if active is not None:
+            stored = self._lifts(connection, owner_id, active.workout_id)
+            current = {
+                "workout_id": active.workout_id,
+                "orientation": active.orientation,
+                "state": active.state,
+                "lifts": [
+                    # A recorded lift has the weight of its last set, and no target.
+                    (
+                        {"exercise": lift.name, "weight": lift.weight, "unit": lift.unit}
+                        if lift.status == "completed"
+                        else self._target(connection, owner_id, lift)
+                    )
+                    | {
+                        "status": lift.status,
+                        "prescription_id": lift.prescription_id,
+                        "exercise_id": lift.exercise_id,
+                    }
+                    for lift in stored
+                ],
+            }
+        options = []
+        for orientation in Orientation:
+            is_lined_up = lined_up is not None and lined_up.orientation == orientation
+            lifts = stored if is_lined_up else self._plan(connection, owner_id, orientation)
+            options.append(
+                {
+                    "orientation": orientation.value,
+                    "lined_up": is_lined_up,
+                    "lifts": [self._target(connection, owner_id, lift) for lift in lifts],
+                }
+            )
+        return {
+            "current": current,
+            "next_in_cycle": self._next_orientation(
+                connection, owner_id, None if lined_up is None else lined_up.workout_id
+            ).value,
+            "options": options,
+        }
+
+    def _target(
+        self, connection: sqlite3.Connection, owner_id: int, lift: WorkoutLift
+    ) -> dict[str, Any]:
+        """Say what to lift. A weight is null when the account has no result to go by."""
+        return {
+            "exercise": lift.name,
+            "weight": lift.weight,
+            "unit": lift.unit,
+            "sets": 3,
+            "reps": self._recommended_reps(
+                connection, owner_id, lift.exercise_id, lift.workout_id or None
+            ),
+        }
+
+    def _lifts(
+        self, connection: sqlite3.Connection, owner_id: int, workout_id: int
+    ) -> tuple[WorkoutLift, ...]:
+        rows = connection.execute(
+            """SELECT wx.id,wx.exercise_id,wx.status,wx.unit,
+            e.canonical_name,COALESCE((SELECT s.weight FROM sets s
+             WHERE s.workout_exercise_id=wx.id ORDER BY s.set_number DESC LIMIT 1),
+             wx.prescribed_weight) AS weight
+            FROM workout_exercises wx JOIN exercises e ON e.id=wx.exercise_id
+            WHERE wx.workout_session_id=? AND wx.status<>'deleted' ORDER BY wx.sequence""",
+            (workout_id,),
+        ).fetchall()
+        lifts = []
+        for row in rows:
+            weight = row["weight"]
+            if weight is None:
+                weight, _ = self._prior_prescription(
+                    connection, owner_id, row["exercise_id"], workout_id
+                )
+            lifts.append(
+                WorkoutLift(
+                    row["canonical_name"],
+                    row["status"],
+                    weight,
+                    row["unit"],
+                    workout_id=workout_id,
+                    prescription_id=row["id"],
+                    exercise_id=row["exercise_id"],
+                )
+            )
+        return tuple(lifts)
+
+    def _plan(
         self,
         connection: sqlite3.Connection,
         owner_id: int,
-        workout_id: int,
         orientation: Orientation,
-    ) -> None:
-        for sequence, category in enumerate(Category, start=1):
+        workout_id: int | None = None,
+    ) -> tuple[WorkoutLift, ...]:
+        """Choose the least recently planned available lift per category, and its weight.
+
+        When a stored workout is being filled in, its ID keeps it out of its own history.
+        """
+        lifts = []
+        for category in Category:
             candidate = connection.execute(
-                """SELECT e.id,e.default_unit FROM exercises e
+                """SELECT e.id,e.canonical_name,e.default_unit FROM exercises e
                 WHERE e.active=1 AND (e.owner_id IS NULL OR e.owner_id=?)
                 AND e.category=? AND e.orientation=? AND NOT EXISTS(
                  SELECT 1 FROM exercise_equipment ee JOIN equipment q ON q.id=ee.equipment_id
@@ -1935,38 +2183,59 @@ class GymService:
                 (owner_id, category.value, orientation.value, owner_id),
             ).fetchone()
             if candidate:
-                prescribed_weight, _ = self._prior_prescription(
-                    connection, workout_id, int(candidate["id"])
+                weight, _ = self._prior_prescription(
+                    connection, owner_id, int(candidate["id"]), workout_id
                 )
-                connection.execute(
-                    """INSERT INTO workout_exercises(
-                    workout_session_id,exercise_id,prescribed_weight,unit,sequence
-                    ) VALUES(?,?,?,?,?)""",
-                    (
-                        workout_id,
-                        candidate["id"],
-                        prescribed_weight,
+                lifts.append(
+                    WorkoutLift(
+                        candidate["canonical_name"],
+                        "prescribed",
+                        weight,
                         candidate["default_unit"],
-                        sequence,
-                    ),
+                        exercise_id=candidate["id"],
+                    )
                 )
+        return tuple(lifts)
+
+    def _prescribe(
+        self,
+        connection: sqlite3.Connection,
+        owner_id: int,
+        workout_id: int,
+        orientation: Orientation,
+    ) -> int:
+        """Store the planned lifts in a workout and return how many there are."""
+        lifts = self._plan(connection, owner_id, orientation, workout_id)
+        connection.executemany(
+            """INSERT INTO workout_exercises(
+            workout_session_id,exercise_id,prescribed_weight,unit,sequence
+            ) VALUES(?,?,?,?,?)""",
+            (
+                (workout_id, lift.exercise_id, lift.weight, lift.unit, sequence)
+                for sequence, lift in enumerate(lifts, start=1)
+            ),
+        )
+        return len(lifts)
 
     def _prior_prescription(
-        self, connection: sqlite3.Connection, workout_id: int, exercise_id: int
+        self,
+        connection: sqlite3.Connection,
+        owner_id: int,
+        exercise_id: int,
+        workout_id: int | None,
     ) -> tuple[float | None, list[float]]:
-        """Derive a prescription from the user's latest recorded result."""
+        """Derive a prescription from the user's latest result outside this workout."""
         rows = connection.execute(
             """SELECT s.completed_reps,s.weight,s.rir,s.technical_failure
             FROM sets s WHERE s.workout_exercise_id=(
              SELECT wx.id FROM workout_exercises wx
              JOIN workout_sessions previous ON previous.id=wx.workout_session_id
-             JOIN workout_sessions current ON current.id=?
-             WHERE wx.exercise_id=? AND previous.user_id=current.user_id
-             AND previous.id<>current.id AND EXISTS(
+             WHERE wx.exercise_id=? AND previous.user_id=?
+             AND previous.id IS NOT ? AND EXISTS(
               SELECT 1 FROM sets recorded WHERE recorded.workout_exercise_id=wx.id)
              ORDER BY previous.started_at DESC,previous.id DESC LIMIT 1)
             ORDER BY s.set_number""",
-            (workout_id, exercise_id),
+            (exercise_id, owner_id, workout_id),
         ).fetchall()
         if not rows:
             return None, []
@@ -2004,7 +2273,7 @@ class GymService:
         ).fetchall()
         prior_results = {
             int(row["exercise_id"]): self._prior_prescription(
-                connection, workout_id, int(row["exercise_id"])
+                connection, workout["user_id"], int(row["exercise_id"]), workout_id
             )
             for row in recommendations
         }
@@ -2019,7 +2288,9 @@ class GymService:
                     "weight": weight,
                     "weight_status": "baseline_required" if weight is None else "known",
                     "previous_set_weights": previous_set_weights,
-                    "reps": self._recommended_reps(connection, workout_id, int(row["exercise_id"])),
+                    "reps": self._recommended_reps(
+                        connection, workout["user_id"], int(row["exercise_id"]), workout_id
+                    ),
                 }
             )
         return {
@@ -2035,17 +2306,21 @@ class GymService:
         }
 
     @staticmethod
-    def _recommended_reps(connection: sqlite3.Connection, workout_id: int, exercise_id: int) -> int:
+    def _recommended_reps(
+        connection: sqlite3.Connection,
+        owner_id: int,
+        exercise_id: int,
+        workout_id: int | None,
+    ) -> int:
         rows = connection.execute(
             """SELECT s.completed_reps,s.rir,s.technical_failure,e.equipment_type
             FROM sets s JOIN workout_exercises wx ON wx.id=s.workout_exercise_id
             JOIN workout_sessions previous ON previous.id=wx.workout_session_id
-            JOIN workout_sessions current ON current.id=?
             JOIN exercises e ON e.id=wx.exercise_id
-            WHERE wx.exercise_id=? AND previous.user_id=current.user_id
-            AND previous.id<>current.id ORDER BY previous.started_at DESC,previous.id DESC,
+            WHERE wx.exercise_id=? AND previous.user_id=?
+            AND previous.id IS NOT ? ORDER BY previous.started_at DESC,previous.id DESC,
             s.set_number DESC LIMIT 1""",
-            (workout_id, exercise_id),
+            (exercise_id, owner_id, workout_id),
         ).fetchall()
         if not rows or rows[0]["equipment_type"] != "bodyweight":
             return 5
