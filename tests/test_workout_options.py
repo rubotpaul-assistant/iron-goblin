@@ -1,4 +1,4 @@
-"""Choosing and lining up a planned workout, through the hosted tools."""
+"""Choosing, lining up and changing a planned workout, through the hosted tools."""
 
 import json
 from collections.abc import AsyncIterator, Callable
@@ -19,11 +19,14 @@ from gym_tracker.domain import Category, Orientation
 from gym_tracker.hosted import (
     LINE_UP_TOOL,
     OPTIONS_TOOL,
+    PREFERENCE_TOOL,
+    SWAP_TOOL,
     UNPLANNED_TOOL,
     AuthorizedOwner,
     HostedAuthorizer,
     create_hosted_app,
 )
+from gym_tracker.lift_swaps import swap_lift
 from gym_tracker.service import GymService
 from gym_tracker.tracer_mcp import ACTIVE_TOOL, HISTORY_TOOL, RECORD_TOOL
 
@@ -414,3 +417,221 @@ def test_a_workout_whose_only_result_was_deleted_can_be_switched(service: GymSer
     # Its deletion is on record, so the workout is closed and not removed.
     service.line_up_workout(owner_id, Orientation.HORIZONTAL, now=TUESDAY)
     assert [status for _, status, _ in _sessions(service)] == ["skipped", "active"]
+
+
+def _swap_out(plan: Result, place: int = 0, **more: str) -> Result:
+    """Return the arguments that swap one lift of the current workout."""
+    lift = plan["current"]["lifts"][place]
+    return {
+        "workout_id": plan["current"]["workout_id"],
+        "prescription_id": lift["prescription_id"],
+        "expected_exercise_id": lift["exercise_id"],
+        **more,
+    }
+
+
+async def _mark(session: ClientSession, exercise: str, preference: str) -> Result:
+    return await _call(session, PREFERENCE_TOOL, {"exercise": exercise, "preference": preference})
+
+
+def _add_vertical(service: GymService, category: Category, *names: str) -> None:
+    for name in names:
+        service.add_exercise(
+            name, category, Orientation.VERTICAL, "machine", owner_id=_owner(service)
+        )
+
+
+@pytest.mark.anyio
+async def test_swapping_goes_round_every_lift_for_that_place(
+    service: GymService, connect: Callable[[str], Any]
+) -> None:
+    _add_vertical(service, Category.PUSH, "Overhead Press")
+    async with connect("writer") as session:
+        plan = await _call(session, LINE_UP_TOOL)
+        others = plan["current"]["lifts"][0]["alternatives"]
+        assert others[0] == "Overhead Press"
+        assert len(others) == 4
+        came_up = []
+        for _ in range(5):
+            swapped = await _call(session, SWAP_TOOL, _swap_out(await _call(session, OPTIONS_TOOL)))
+            came_up.append(swapped["exercise"])
+        assert came_up == [*others, "Dip"]
+        after = await _call(session, OPTIONS_TOOL)
+        assert _names(after["current"]["lifts"]) == ["Dip", "Pulldown", "Squat"]
+        # Going past a lift doesn't add it to later plans.
+        await _record(session, after["current"], "60")
+        await _call(session, LINE_UP_TOOL, {"orientation": "horizontal"})
+        vertical = (await _call(session, OPTIONS_TOOL))["options"][1]
+        assert _names(vertical["lifts"]) == ["Overhead Press", "Pulldown", "Squat"]
+
+
+@pytest.mark.anyio
+async def test_a_swapped_in_lift_is_recorded_and_then_planned(
+    connect: Callable[[str], Any],
+) -> None:
+    async with connect("writer") as session:
+        plan = await _call(session, LINE_UP_TOOL)
+        swapped = await _call(session, SWAP_TOOL, _swap_out(plan, 2, exercise="leg press"))
+        assert (swapped["exercise"], swapped["weight"], swapped["unit"]) == (
+            "Leg Press",
+            None,
+            "lb",
+        )
+        assert swapped["replaced"] == {"exercise": "Squat", "preference": None}
+        card = await _call(session, DASHBOARD_TOOL)
+        assert card["bubbles"][2] == {
+            "glyph": "dumbbell",
+            "value": "You pick",
+            "label": "Leg Press",
+            "swap": {
+                "name": "Leg Press",
+                "workout_id": swapped["workout_id"],
+                "prescription_id": swapped["prescription_id"],
+                "exercise_id": swapped["exercise_id"],
+            },
+        }
+        assert "alternatives" not in card["lift"]
+        await _record(session, (await _call(session, OPTIONS_TOOL))["current"], "60")
+        card = await _call(session, DASHBOARD_TOOL)
+        assert not any("swap" in bubble for bubble in card["bubbles"])
+        await _mark(session, "Squat", "banned")
+        following = await _call(session, OPTIONS_TOOL)
+        assert following["options"][1]["lifts"][2]["exercise"] == "Leg Press"
+
+
+@pytest.mark.anyio
+async def test_a_ban_holds_for_one_account_and_clears(
+    service: GymService, connect: Callable[[str], Any]
+) -> None:
+    # Both accounts see the shared lifts, and only one of them bans one.
+    with service.database.connect() as connection:
+        connection.execute("UPDATE exercises SET owner_id=NULL")
+    _add_vertical(service, Category.PULL, "Chin-Up Machine")
+    async with connect("writer") as session, connect("eastern") as other:
+        theirs = await _call(other, LINE_UP_TOOL, {"orientation": "vertical"})
+        await _call(session, LINE_UP_TOOL)
+        await _mark(session, "Chin-Up Machine", "less_preferred")
+        assert (await _mark(session, "pulldowns", "preferred"))["swapped"] is None
+        plan = await _call(session, LINE_UP_TOOL)
+        while plan["current"]["lifts"][1]["exercise"] != "Pulldown":
+            await _call(session, SWAP_TOOL, _swap_out(plan, 1))
+            plan = await _call(session, OPTIONS_TOOL)
+
+        banned = await _mark(session, "Pulldown", "banned")
+        assert banned["swapped"]["replaced"] == {"exercise": "Pulldown", "preference": "banned"}
+        plan = await _call(session, OPTIONS_TOOL)
+        lift = plan["current"]["lifts"][1]
+        assert lift["exercise"] == "Neutral-Grip Lat Pulldown"
+        assert "Pulldown" not in lift["alternatives"]
+        # A lift they'd rather not do comes up last.
+        assert lift["alternatives"][-1] == "Chin-Up Machine"
+        assert plan["preferences"] == [
+            {"exercise": "Chin-Up Machine", "preference": "less_preferred"},
+            {"exercise": "Pulldown", "preference": "banned"},
+        ]
+        refused = await _refusal(session, SWAP_TOOL, _swap_out(plan, 1, exercise="Pulldown"))
+        assert refused["code"] == "LIFT_UNAVAILABLE"
+        # Iron plans the less preferred one, because the only other one is banned.
+        await _call(session, LINE_UP_TOOL, {"orientation": "horizontal"})
+        plan = await _call(session, LINE_UP_TOOL, {"orientation": "vertical"})
+        assert plan["current"]["lifts"][1]["exercise"] == "Chin-Up Machine"
+
+        assert await _call(other, OPTIONS_TOOL) == theirs
+        assert theirs["current"]["lifts"][1]["exercise"] == "Pulldown"
+
+        cleared = await _mark(session, "Pulldown", "none")
+        assert (cleared["preference"], cleared["swapped"]) == (None, None)
+        await _call(session, LINE_UP_TOOL, {"orientation": "horizontal"})
+        plan = await _call(session, LINE_UP_TOOL, {"orientation": "vertical"})
+        assert plan["current"]["lifts"][1]["exercise"] == "Pulldown"
+
+
+@pytest.mark.anyio
+async def test_two_names_for_one_lift_share_their_weight_and_their_mark(
+    service: GymService, connect: Callable[[str], Any], clock: Clock
+) -> None:
+    _add_vertical(
+        service, Category.PULL, "Reverse-Grip Lat Pulldown", "Underhand-Grip Lat Pulldown"
+    )
+    async with connect("writer") as session:
+        plan = await _call(session, LINE_UP_TOOL)
+        await _call(session, SWAP_TOOL, _swap_out(plan, 1, exercise="underhand grip lat pulldown"))
+        await _record(session, (await _call(session, OPTIONS_TOOL))["current"], "80")
+        clock.pass_days(1)
+        await _mark(session, "Reverse-Grip Lat Pulldown", "preferred")
+        plan = await _call(session, LINE_UP_TOOL, {"orientation": "vertical"})
+        lift = plan["current"]["lifts"][1]
+        assert (lift["exercise"], lift["weight"]) == ("Reverse-Grip Lat Pulldown", 80)
+        assert "Underhand-Grip Lat Pulldown" not in lift["alternatives"]
+        await _mark(session, "Underhand-Grip Lat Pulldown", "banned")
+        plan = await _call(session, OPTIONS_TOOL)
+        assert plan["current"]["lifts"][1]["exercise"] == "Pulldown"
+        assert len(plan["preferences"]) == 1
+
+
+@pytest.mark.anyio
+async def test_a_swap_that_cannot_be_made_changes_nothing(
+    service: GymService, connect: Callable[[str], Any]
+) -> None:
+    async with connect("reader") as session:
+        for tool in (SWAP_TOOL, PREFERENCE_TOOL):
+            assert await _refusal(session, tool, {}) == {"code": "INVALID_INPUT"}
+        mark = {"exercise": "Dip", "preference": "banned"}
+        assert await _refusal(session, PREFERENCE_TOOL, mark) == {"code": "INSUFFICIENT_SCOPE"}
+    async with connect("writer") as session:
+        plan = await _call(session, LINE_UP_TOOL)
+        first = _swap_out(plan)
+        unknown = await _refusal(session, SWAP_TOOL, first | {"exercise": "Handstand"})
+        assert unknown["code"] == "UNKNOWN_EXERCISE"
+        assert unknown["known_exercises"] == plan["current"]["lifts"][0]["alternatives"]
+        for wrong in ("Dip", "Bench", "Hip Thrust"):
+            refused = await _refusal(session, SWAP_TOOL, first | {"exercise": wrong})
+            assert refused["code"] == "INVALID_INPUT"
+        missing = await _refusal(session, SWAP_TOOL, first | {"workout_id": 99})
+        assert missing == {"code": "WORKOUT_OR_PRESCRIPTION_NOT_FOUND"}
+        unknown = await _refusal(
+            session, PREFERENCE_TOOL, {"exercise": "Handstand", "preference": "banned"}
+        )
+        assert "Dip" in unknown["known_exercises"]
+        assert await _call(session, OPTIONS_TOOL) == plan
+
+        # A second tap that was on its way when the first one landed doesn't swap again.
+        await _call(session, SWAP_TOOL, first)
+        assert await _refusal(session, SWAP_TOOL, first) == {"code": "WORKOUT_STATE_CONFLICT"}
+        current = (await _call(session, OPTIONS_TOOL))["current"]
+        await _record(session, current, "60", count=1)
+        done = _swap_out({"current": current})
+        assert await _refusal(session, SWAP_TOOL, done) == {"code": "WORKOUT_STATE_CONFLICT"}
+        with service.database.connect() as connection:
+            connection.execute("DROP TABLE sets")
+        assert await _refusal(session, SWAP_TOOL, done) == {"code": "UNAVAILABLE"}
+
+
+@pytest.mark.anyio
+async def test_the_last_lift_for_a_place_stays_even_when_banned(
+    service: GymService, connect: Callable[[str], Any]
+) -> None:
+    async with connect("writer") as session:
+        plan = await _call(session, LINE_UP_TOOL)
+        for name in plan["current"]["lifts"][2]["alternatives"]:
+            await _mark(session, name, "banned")
+        plan = await _call(session, OPTIONS_TOOL)
+        assert "alternatives" not in plan["current"]["lifts"][2]
+        assert await _refusal(session, SWAP_TOOL, _swap_out(plan, 2)) == {"code": "NO_OTHER_LIFT"}
+        assert (await _mark(session, "Squat", "banned"))["swapped"] is None
+        current = (await _call(session, OPTIONS_TOOL))["current"]
+        assert _names(current["lifts"]) == ["Dip", "Pulldown", "Squat"]
+
+
+def test_a_bodyweight_swap_needs_no_weight(service: GymService) -> None:
+    owner_id = _owner(service)
+    service.add_exercise(
+        "Air Squat", Category.LEGS, Orientation.VERTICAL, "bodyweight", owner_id=owner_id
+    )
+    current = service.line_up_workout(owner_id, Orientation.VERTICAL, now=TUESDAY)["current"]
+    lift = current["lifts"][2]
+    assert (lift["exercise"], lift["weight"]) == ("Air Squat", None)
+    ids = (current["workout_id"], lift["prescription_id"])
+    away = swap_lift(service, owner_id, *ids, lift["exercise_id"], "Squat")
+    back = swap_lift(service, owner_id, *ids, away["exercise_id"], "Bodyweight Squat")
+    assert (back["exercise"], back["weight"]) == ("Air Squat", 0)

@@ -26,6 +26,12 @@ from gym_tracker.domain import (
     parse_weight_kg,
     progression_weight,
 )
+from gym_tracker.lift_choices import (
+    lift_choices,
+    other_names,
+    preferences,
+    same_movement_ids,
+)
 from gym_tracker.pilot_account import EventDay
 
 PACIFIC = ZoneInfo("America/Los_Angeles")
@@ -153,7 +159,8 @@ class PerformedWorkout:
 class WorkoutLift:
     """One lift in the active workout, with the weight performed or prescribed.
 
-    The IDs are what recording its result needs.
+    The IDs are what recording its result needs. The alternatives are the lifts it can be
+    swapped for, and only a lift still to do has any.
     """
 
     name: str
@@ -163,6 +170,7 @@ class WorkoutLift:
     workout_id: int = 0
     prescription_id: int = 0
     exercise_id: int = 0
+    alternatives: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -191,6 +199,13 @@ class LiftSet:
     reps: int
     weight: float
     unit: str
+
+
+def mark_done(connection: sqlite3.Connection, exercise_id: int) -> None:
+    """Let Iron plan one of an account's own exercises from now on, once it's recorded."""
+    connection.execute(
+        "UPDATE exercises SET active=1 WHERE id=? AND owner_id IS NOT NULL", (exercise_id,)
+    )
 
 
 class GymService:
@@ -1290,6 +1305,7 @@ class GymService:
                 workout_exercise["id"],
             ),
         )
+        mark_done(connection, int(workout_exercise["exercise_id"]))
         working_weight = set_weights[-1]
         next_weight, reason = (working_weight, "baseline_recorded")
         if equipment:
@@ -2088,6 +2104,7 @@ class GymService:
                         "prescription_id": lift.prescription_id,
                         "exercise_id": lift.exercise_id,
                     }
+                    | ({"alternatives": list(lift.alternatives)} if lift.alternatives else {})
                     for lift in stored
                 ],
             }
@@ -2108,6 +2125,7 @@ class GymService:
                 connection, owner_id, None if lined_up is None else lined_up.workout_id
             ).value,
             "options": options,
+            "preferences": preferences(connection, owner_id),
         }
 
     def _target(
@@ -2129,7 +2147,7 @@ class GymService:
     ) -> tuple[WorkoutLift, ...]:
         rows = connection.execute(
             """SELECT wx.id,wx.exercise_id,wx.status,wx.unit,
-            e.canonical_name,COALESCE((SELECT s.weight FROM sets s
+            e.canonical_name,e.category,e.orientation,COALESCE((SELECT s.weight FROM sets s
              WHERE s.workout_exercise_id=wx.id ORDER BY s.set_number DESC LIMIT 1),
              wx.prescribed_weight) AS weight
             FROM workout_exercises wx JOIN exercises e ON e.id=wx.exercise_id
@@ -2143,6 +2161,16 @@ class GymService:
                 weight, _ = self._prior_prescription(
                     connection, owner_id, row["exercise_id"], workout_id
                 )
+            alternatives: tuple[str, ...] = ()
+            if row["status"] == "prescribed":
+                choices = lift_choices(
+                    connection,
+                    owner_id,
+                    Category(row["category"]),
+                    Orientation(row["orientation"]),
+                    workout_id,
+                )
+                alternatives = other_names(choices, row["canonical_name"])
             lifts.append(
                 WorkoutLift(
                     row["canonical_name"],
@@ -2152,6 +2180,7 @@ class GymService:
                     workout_id=workout_id,
                     prescription_id=row["id"],
                     exercise_id=row["exercise_id"],
+                    alternatives=alternatives,
                 )
             )
         return tuple(lifts)
@@ -2163,38 +2192,25 @@ class GymService:
         orientation: Orientation,
         workout_id: int | None = None,
     ) -> tuple[WorkoutLift, ...]:
-        """Choose the least recently planned available lift per category, and its weight.
+        """Choose the best lift per category for this account, and its weight.
 
         When a stored workout is being filled in, its ID keeps it out of its own history.
         """
         lifts = []
         for category in Category:
-            candidate = connection.execute(
-                """SELECT e.id,e.canonical_name,e.default_unit FROM exercises e
-                WHERE e.active=1 AND (e.owner_id IS NULL OR e.owner_id=?)
-                AND e.category=? AND e.orientation=? AND NOT EXISTS(
-                 SELECT 1 FROM exercise_equipment ee JOIN equipment q ON q.id=ee.equipment_id
-                 WHERE ee.exercise_id=e.id AND ee.required=1 AND q.available=0
-                 AND (q.owner_id IS NULL OR q.owner_id=e.owner_id))
-                ORDER BY COALESCE((SELECT MAX(ws.started_at) FROM workout_exercises wx
-                 JOIN workout_sessions ws ON ws.id=wx.workout_session_id
-                 WHERE wx.exercise_id=e.id AND ws.user_id=? AND wx.status<>'deleted'),'') ASC,
-                 e.owner_id IS NULL,e.canonical_name ASC LIMIT 1""",
-                (owner_id, category.value, orientation.value, owner_id),
-            ).fetchone()
-            if candidate:
-                weight, _ = self._prior_prescription(
-                    connection, owner_id, int(candidate["id"]), workout_id
+            choices = lift_choices(connection, owner_id, category, orientation, workout_id)
+            choice = next((choice for choice in choices if choice.planned), None)
+            if choice is None or choice.exercise_id is None:
+                continue
+            lifts.append(
+                WorkoutLift(
+                    choice.name,
+                    "prescribed",
+                    self.next_weight(connection, owner_id, choice.exercise_id, workout_id),
+                    choice.unit or "lb",
+                    exercise_id=choice.exercise_id,
                 )
-                lifts.append(
-                    WorkoutLift(
-                        candidate["canonical_name"],
-                        "prescribed",
-                        weight,
-                        candidate["default_unit"],
-                        exercise_id=candidate["id"],
-                    )
-                )
+            )
         return tuple(lifts)
 
     def _prescribe(
@@ -2217,6 +2233,16 @@ class GymService:
         )
         return len(lifts)
 
+    def next_weight(
+        self,
+        connection: sqlite3.Connection,
+        owner_id: int,
+        exercise_id: int,
+        workout_id: int | None = None,
+    ) -> float | None:
+        """Return what to lift next, or None when the account has no result to go by."""
+        return self._prior_prescription(connection, owner_id, exercise_id, workout_id)[0]
+
     def _prior_prescription(
         self,
         connection: sqlite3.Connection,
@@ -2230,12 +2256,12 @@ class GymService:
             FROM sets s WHERE s.workout_exercise_id=(
              SELECT wx.id FROM workout_exercises wx
              JOIN workout_sessions previous ON previous.id=wx.workout_session_id
-             WHERE wx.exercise_id=? AND previous.user_id=?
+             WHERE wx.exercise_id IN (SELECT value FROM json_each(?)) AND previous.user_id=?
              AND previous.id IS NOT ? AND EXISTS(
               SELECT 1 FROM sets recorded WHERE recorded.workout_exercise_id=wx.id)
              ORDER BY previous.started_at DESC,previous.id DESC LIMIT 1)
             ORDER BY s.set_number""",
-            (exercise_id, owner_id, workout_id),
+            (same_movement_ids(connection, owner_id, exercise_id), owner_id, workout_id),
         ).fetchall()
         if not rows:
             return None, []
@@ -2317,10 +2343,10 @@ class GymService:
             FROM sets s JOIN workout_exercises wx ON wx.id=s.workout_exercise_id
             JOIN workout_sessions previous ON previous.id=wx.workout_session_id
             JOIN exercises e ON e.id=wx.exercise_id
-            WHERE wx.exercise_id=? AND previous.user_id=?
+            WHERE wx.exercise_id IN (SELECT value FROM json_each(?)) AND previous.user_id=?
             AND previous.id IS NOT ? ORDER BY previous.started_at DESC,previous.id DESC,
             s.set_number DESC LIMIT 1""",
-            (exercise_id, owner_id, workout_id),
+            (same_movement_ids(connection, owner_id, exercise_id), owner_id, workout_id),
         ).fetchall()
         if not rows or rows[0]["equipment_type"] != "bodyweight":
             return 5

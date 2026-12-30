@@ -28,6 +28,25 @@ class Orientation(StrEnum):
         return self.HORIZONTAL if self is self.VERTICAL else self.VERTICAL
 
 
+# Different everyday words for one movement, as name_key writes them.
+SAME_MOVEMENT = (
+    frozenset({"airsquat", "bodyweightsquat"}),
+    frozenset({"pressup", "pushup"}),
+    frozenset({"reversegriplatpulldown", "underhandgriplatpulldown"}),
+)
+
+
+def name_key(name: str) -> str:
+    """Reduce a name so that "push ups", "Pushups" and "Push-Up" are the same."""
+    return "".join(word.removesuffix("s") for word in re.findall(r"[^\W_]+", name.casefold()))
+
+
+def movement_key(name: str) -> str:
+    """Reduce a name so that different words for one movement are the same too."""
+    key = name_key(name)
+    return min(next((group for group in SAME_MOVEMENT if key in group), {key}))
+
+
 @dataclass(frozen=True)
 class EquipmentRange:
     """Weights supported by a piece of equipment."""

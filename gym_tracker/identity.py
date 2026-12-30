@@ -15,6 +15,9 @@ INSTRUCTIONS = (
     "the workout with iron_goblin_get_workout_options: it names the lifts and carries the IDs "
     "that recording needs, and it plans the next horizontal and vertical workouts. "
     "iron_goblin_line_up_workout makes one of the two the active workout. "
+    "iron_goblin_swap_lift trades a planned lift for another, and "
+    "iron_goblin_set_exercise_preference marks an exercise as preferred, less preferred or "
+    "banned for this account. "
     "Save a workout Iron didn't plan with iron_goblin_log_unplanned_workout. "
     "iron_goblin_show_dashboard draws the current workout as a card."
 )
