@@ -40,6 +40,12 @@ EXPORT_QUERIES = {
         WHERE e.owner_id=? AND (q.owner_id IS NULL OR q.owner_id=e.owner_id)
         ORDER BY ee.exercise_id,ee.equipment_id
     """,
+    "exercise_preferences": """
+        SELECT p.exercise_id,e.canonical_name,p.preference,p.updated_at
+        FROM exercise_preferences p JOIN exercises e ON e.id=p.exercise_id
+        WHERE p.owner_id=? AND (e.owner_id IS NULL OR e.owner_id=p.owner_id)
+        ORDER BY p.exercise_id
+    """,
     "cardio": """
         SELECT id,activity_type,canonical_activity,started_at,local_date,duration_seconds,
         distance_meters,elevation_gain_meters,intensity_rpe,met_value,met_source,

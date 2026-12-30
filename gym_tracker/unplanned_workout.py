@@ -7,7 +7,6 @@ workout is planned.
 
 from __future__ import annotations
 
-import re
 import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -16,7 +15,7 @@ from decimal import Decimal
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from gym_tracker.domain import Category, Orientation
+from gym_tracker.domain import SAME_MOVEMENT, Category, Orientation, name_key
 from gym_tracker.history_import import (
     MAX_NAME,
     MAX_NOTES,
@@ -29,13 +28,11 @@ from gym_tracker.history_import import (
     insert_exercise,
     insert_workout,
 )
-from gym_tracker.service import GymError
+from gym_tracker.service import GymError, mark_done
 
 EARLIEST = date(2000, 1, 1)
 MAX_ENTRIES = 20
 BODYWEIGHT = "bodyweight"
-# Different everyday words for one movement, as name_key writes them.
-SAME_MOVEMENT = (frozenset({"airsquat", "bodyweightsquat"}), frozenset({"pressup", "pushup"}))
 
 
 class UnknownExercise(GymError):
@@ -75,7 +72,7 @@ class UnplannedWorkout:
 
 
 @dataclass(frozen=True)
-class _CatalogExercise:
+class CatalogExercise:
     """An exercise the account can use. It has no ID until it is stored."""
 
     exercise_id: int | None
@@ -126,7 +123,7 @@ def record_unplanned_workout(
     if not EARLIEST <= local_date <= today:
         raise GymError(f"the workout date must be between {EARLIEST} and today, {today}")
 
-    catalog = _catalog(connection, owner_id)
+    catalog = exercise_catalog(connection, owner_id)
     entries = [_entry(catalog, exercise, local_date) for exercise in workout.exercises]
     names = [name_key(exercise.name) for exercise, _ in entries]
     if len(set(names)) != len(names):
@@ -170,6 +167,7 @@ def record_unplanned_workout(
         prescription_id = insert_exercise(
             connection, workout_id, exercise_id, sequence, exercise, time_zone
         )
+        mark_done(connection, exercise_id)
         recorded.append(
             {
                 "exercise": name,
@@ -194,12 +192,9 @@ def record_unplanned_workout(
     }
 
 
-def name_key(name: str) -> str:
-    """Reduce a name so that "push ups", "Pushups" and "Push-Up" are the same."""
-    return "".join(word.removesuffix("s") for word in re.findall(r"[^\W_]+", name.casefold()))
-
-
-def _catalog(connection: sqlite3.Connection, owner_id: int) -> list[tuple[str, _CatalogExercise]]:
+def exercise_catalog(
+    connection: sqlite3.Connection, owner_id: int
+) -> list[tuple[str, CatalogExercise]]:
     """Pair each name and alias the account can use with its exercise, its own ones first."""
     rows = connection.execute(
         """WITH labels AS (
@@ -214,7 +209,7 @@ def _catalog(connection: sqlite3.Connection, owner_id: int) -> list[tuple[str, _
     return [
         (
             str(row["label"]),
-            _CatalogExercise(
+            CatalogExercise(
                 int(row["id"]),
                 str(row["canonical_name"]),
                 ExerciseClass(
@@ -229,7 +224,7 @@ def _catalog(connection: sqlite3.Connection, owner_id: int) -> list[tuple[str, _
     ]
 
 
-def _find(catalog: list[tuple[str, _CatalogExercise]], name: str) -> _CatalogExercise | None:
+def find_exercise(catalog: list[tuple[str, CatalogExercise]], name: str) -> CatalogExercise | None:
     """Try the name as written, then its everyday spellings, then other words for it."""
     written, key = name.strip().casefold(), name_key(name)
     others = next((group for group in SAME_MOVEMENT if key in group), frozenset())
@@ -246,16 +241,16 @@ def _find(catalog: list[tuple[str, _CatalogExercise]], name: str) -> _CatalogExe
 
 
 def _entry(
-    catalog: list[tuple[str, _CatalogExercise]], given: UnplannedExercise, local_date: date
+    catalog: list[tuple[str, CatalogExercise]], given: UnplannedExercise, local_date: date
 ) -> tuple[HistoryExercise, int | None]:
     """Resolve one described exercise, and settle what its missing weights mean."""
-    found = _find(catalog, given.name)
+    found = find_exercise(catalog, given.name)
     if found is None:
         if given.new_exercise is None:
             known = sorted({exercise.name for _, exercise in catalog}, key=str.casefold)
             raise UnknownExercise(given.name, tuple(known))
         name = " ".join(given.name.split())
-        found = _CatalogExercise(None, name, given.new_exercise, None)
+        found = CatalogExercise(None, name, given.new_exercise, None)
     # A missing weight on a barbell is a gap to ask about. Saved as zero, it would lower
     # the next planned weight.
     if found.classification.equipment_type.casefold() != BODYWEIGHT and any(

@@ -66,6 +66,30 @@ shows. An account still has one active workout at a time.
   the first free day. That date is only a label.
 - **Time off:** the planner steps from each lift's latest result, however old.
 
+## Swapping a lift and marking exercises
+
+`iron_goblin_swap_lift` and `iron_goblin_set_exercise_preference` are always
+available and need write permission. The card uses both: a tap on a lift swaps it.
+
+- **A place in a workout:** a lift can be swapped for another of the same category
+  and orientation, until it's recorded. Without a name, the next one comes up, and
+  repeated swaps go round them all. The order is the account's own lifts, then a
+  short built-in list, then the less preferred ones.
+- **The built-in list:** it's in `gym_tracker/lift_choices.py`. A lift from it joins
+  the account when someone swaps it in, with `active=0`, so Iron doesn't plan it
+  until it has been recorded or marked as preferred. One also steps in when every
+  lift the account had for a place is banned.
+- **Preferences:** `exercise_preferences` holds one mark per account and exercise:
+  `preferred`, `less_preferred` or `banned`. No row means neither. Iron plans
+  preferred lifts first and less preferred ones only when nothing else fits. It
+  never plans or offers a banned one. A mark never affects another account, also on
+  an exercise that they share.
+- **A ban during a workout:** it swaps the lift out of the current workout as well,
+  unless it's recorded or nothing else fits.
+- **Two names for one lift:** names listed together in `SAME_MOVEMENT`, such as
+  reverse-grip and underhand-grip pulldowns, count as one lift. They share a mark
+  and the last weight, and each result keeps the name it was logged under.
+
 ## Workouts Iron didn't plan
 
 `iron_goblin_log_unplanned_workout` is always available and needs write

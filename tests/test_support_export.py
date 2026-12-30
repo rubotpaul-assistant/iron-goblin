@@ -11,6 +11,8 @@ import pytest
 
 from gym_tracker.db import Database
 from gym_tracker.domain import Category, Orientation
+from gym_tracker.lift_choices import Preference
+from gym_tracker.lift_swaps import set_preference
 from gym_tracker.pilot_account import Account, Product
 from gym_tracker.pilot_invites import ProductInvites, VerifiedRecipient
 from gym_tracker.service import GymService, ScheduledStrengthResult, WorkoutRecordNotFound
@@ -42,6 +44,7 @@ def test_export_is_owner_scoped_and_does_not_include_replay_secret(tmp_path: Pat
             owner_id=owner,
         )
         service.add_alias(f"{label} alias", f"{label} exercise", owner_id=owner)
+        set_preference(service, owner, f"{label} exercise", Preference.PREFERRED)
         service.begin_workout(scheduled=True, now=NOW, owner_id=owner)
         active = service.active_scheduled_workout(owner)
         assert active is not None
@@ -77,6 +80,9 @@ def test_export_is_owner_scoped_and_does_not_include_replay_secret(tmp_path: Pat
     assert rows["equipment"][0]["name"] == "own machine"
     assert [row["weight"] for row in rows["equipment_loads"]] == [10, 20]
     assert rows["exercise_aliases"][0]["alias"] == "own alias"
+    assert [(row["canonical_name"], row["preference"]) for row in rows["exercise_preferences"]] == [
+        ("Own Exercise", "preferred")
+    ]
     assert rows["exercise_equipment"][0]["equipment_name"] == "own machine"
     assert rows["audit"][0]["operation"] == "record_scheduled_strength_result"
     assert rows["identities"][0]["external_sender_id"] == "own-sender-identifier"

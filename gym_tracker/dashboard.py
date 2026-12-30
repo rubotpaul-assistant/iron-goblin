@@ -31,6 +31,7 @@ TOOL = {
 }
 _GLYPHS = ("barbell", "kettle", "dumbbell")
 _LONGEST = 22
+_INTERNAL = {"status", "alternatives"}
 
 
 def page_html() -> str:
@@ -67,7 +68,7 @@ def dashboard(lifts: Sequence[WorkoutLift]) -> dict[str, Any]:
         "main": main,
         "line": line,
         "bubbles": [
-            {"glyph": glyph, "value": _weight(lift), "label": _short(lift.name)}
+            {"glyph": glyph, "value": _weight(lift), "label": _short(lift.name)} | _swap(lift)
             for glyph, lift in zip(_GLYPHS, lifts[start:], strict=False)
         ],
         "action": action,
@@ -85,8 +86,22 @@ def summary(data: dict[str, Any]) -> str:
 
 
 def _next_lift(lift: WorkoutLift) -> dict[str, Any]:
-    """Return the next lift whole, without its state."""
-    return {key: value for key, value in asdict(lift).items() if key != "status"}
+    """Return the next lift whole, without its state and what it can be swapped for."""
+    return {key: value for key, value in asdict(lift).items() if key not in _INTERNAL}
+
+
+def _swap(lift: WorkoutLift) -> dict[str, Any]:
+    """Return what the page needs to swap a lift, if there is another one to swap it for."""
+    if not lift.alternatives:
+        return {}
+    return {
+        "swap": {
+            "name": lift.name,
+            "workout_id": lift.workout_id,
+            "prescription_id": lift.prescription_id,
+            "exercise_id": lift.exercise_id,
+        }
+    }
 
 
 def _weight(lift: WorkoutLift) -> str:

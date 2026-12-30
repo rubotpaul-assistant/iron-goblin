@@ -104,6 +104,13 @@ CREATE TABLE IF NOT EXISTS workout_exercises (
  UNIQUE(workout_session_id,exercise_id), UNIQUE(workout_session_id,sequence)
 );
 {SETS_TABLE}
+CREATE TABLE IF NOT EXISTS exercise_preferences (
+ owner_id INTEGER NOT NULL REFERENCES users(id),
+ exercise_id INTEGER NOT NULL REFERENCES exercises(id) ON DELETE CASCADE,
+ preference TEXT NOT NULL CHECK(preference IN ('preferred','less_preferred','banned')),
+ updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ PRIMARY KEY(owner_id,exercise_id)
+);
 CREATE TABLE IF NOT EXISTS sync_state (
  singleton INTEGER PRIMARY KEY CHECK(singleton=1), pending INTEGER NOT NULL DEFAULT 0,
  last_success_at TEXT, last_error TEXT

@@ -62,6 +62,8 @@ from gym_tracker.history_import import (
     import_history_workout,
 )
 from gym_tracker.identity import ICONS, INSTRUCTIONS, WEBSITE_URL
+from gym_tracker.lift_choices import Preference
+from gym_tracker.lift_swaps import NoOtherLift, UnavailableLift, set_preference, swap_lift
 from gym_tracker.service import (
     GymError,
     GymService,
@@ -89,6 +91,8 @@ from gym_tracker.unplanned_workout import (
 UNPLANNED_TOOL = "iron_goblin_log_unplanned_workout"
 OPTIONS_TOOL = "iron_goblin_get_workout_options"
 LINE_UP_TOOL = "iron_goblin_line_up_workout"
+SWAP_TOOL = "iron_goblin_swap_lift"
+PREFERENCE_TOOL = "iron_goblin_set_exercise_preference"
 SAMPLE_TOOL = "iron_goblin_stage_sample_workout"
 HISTORY_IMPORT_TOOL = "iron_goblin_import_history_workout"
 EQUIPMENT_TOOL = "iron_goblin_set_exercise_equipment"
@@ -318,6 +322,30 @@ class LineUpInput(_ImportModel):
     )
 
 
+class SwapLiftInput(_ImportModel):
+    workout_id: StrictInt = Field(ge=1, le=2**63 - 1)
+    prescription_id: StrictInt = Field(ge=1, le=2**63 - 1)
+    expected_exercise_id: StrictInt = Field(
+        ge=1, le=2**63 - 1, description="The exercise_id of the lift to swap out."
+    )
+    exercise: StrictStr | None = Field(
+        default=None,
+        min_length=1,
+        max_length=100,
+        description="The lift the person asked for instead. Leave it out for the next alternative.",
+    )
+
+
+class PreferenceInput(_ImportModel):
+    exercise: StrictStr = Field(
+        min_length=1, max_length=100, description="The exercise in the person's own words."
+    )
+    preference: Literal["preferred", "less_preferred", "banned", "none"] = Field(
+        description="preferred comes up before other lifts, less_preferred only when nothing "
+        "else fits, and banned never. none clears the mark."
+    )
+
+
 class DecisionError(Exception):
     def __init__(self, status: int, code: str) -> None:
         super().__init__(code)
@@ -388,6 +416,24 @@ class AuthorizedOwner:
             now=self.now(),
             time_zone=self.time_zone,
         )
+
+    def swap(self, request: SwapLiftInput) -> dict[str, Any]:
+        """Trade one unrecorded lift of this account's current workout for another."""
+        self.context(None, WorkoutScope.WRITE)
+        return swap_lift(
+            self.service,
+            self.owner_id,
+            request.workout_id,
+            request.prescription_id,
+            request.expected_exercise_id,
+            request.exercise,
+        )
+
+    def prefer(self, request: PreferenceInput) -> dict[str, Any]:
+        """Mark one exercise for this account alone, or clear its mark."""
+        self.context(None, WorkoutScope.WRITE)
+        preference = None if request.preference == "none" else Preference(request.preference)
+        return set_preference(self.service, self.owner_id, request.exercise, preference)
 
     def log_unplanned(self, request: UnplannedWorkoutInput) -> RecordedResponse:
         """Record a workout that Iron didn't plan. A retry with its key changes nothing."""
@@ -556,6 +602,39 @@ def _plan_workout(
     )
 
 
+def _choose_lift(
+    owner: AuthorizedOwner, name: str, arguments: dict[str, Any]
+) -> types.CallToolResult:
+    """Swap a planned lift, or mark an exercise."""
+    try:
+        if name == SWAP_TOOL:
+            changed = owner.swap(SwapLiftInput.model_validate(arguments))
+        else:
+            changed = owner.prefer(PreferenceInput.model_validate(arguments))
+    except TracerAccessDenied:
+        return _tool_error("INSUFFICIENT_SCOPE")
+    except ValidationError:
+        return _tool_error("INVALID_INPUT")
+    except WorkoutRecordNotFound:
+        return _tool_error("WORKOUT_OR_PRESCRIPTION_NOT_FOUND")
+    except WorkoutStateConflict:
+        return _tool_error("WORKOUT_STATE_CONFLICT")
+    except UnknownExercise as exc:
+        return _tool_error("UNKNOWN_EXERCISE", exercise=exc.name, known_exercises=list(exc.known))
+    except NoOtherLift:
+        return _tool_error("NO_OTHER_LIFT")
+    except UnavailableLift as exc:
+        return _tool_error("LIFT_UNAVAILABLE", detail=str(exc))
+    except GymError as exc:
+        return _tool_error("INVALID_INPUT", detail=str(exc))
+    except SQLiteError:
+        return _tool_error("UNAVAILABLE")
+    return types.CallToolResult(
+        content=[types.TextContent(type="text", text=json.dumps(changed, separators=(",", ":")))],
+        structuredContent=changed,
+    )
+
+
 def create_hosted_app(
     authorizer: HostedAuthorizer,
     openapi: dict[str, Any],
@@ -599,7 +678,8 @@ def create_hosted_app(
             "the workout already lined up or under way, with the IDs that recording its lifts "
             "needs. Call this when the person asks what their workout is or what they can choose "
             "from. A null weight means Iron has no result to go by, so the person picks it. The "
-            "weights don't allow for time off.",
+            "weights don't allow for time off. Each lift still to do has the alternatives it can "
+            "be swapped for, and preferences lists the exercises the person has marked.",
             inputSchema={"type": "object", "properties": {}, "additionalProperties": False},
             annotations=types.ToolAnnotations(readOnlyHint=True),
         )
@@ -616,6 +696,36 @@ def create_hosted_app(
             "closed first. On WORKOUT_IN_PROGRESS nothing changed: ask whether they're done with "
             "that workout.",
             inputSchema=LineUpInput.model_json_schema(),
+            annotations=types.ToolAnnotations(
+                readOnlyHint=False, destructiveHint=False, idempotentHint=True
+            ),
+        )
+    )
+    tools.append(
+        types.Tool(
+            name=SWAP_TOOL,
+            title="Swap a lift",
+            description="Trade a lift in the current workout for another of the same kind, such as "
+            "one vertical push for another. Call this when the person wants something else for a "
+            f"lift, with its IDs from {OPTIONS_TOOL}. Leave exercise out for the next alternative, "
+            "or name the one they asked for. It changes this workout only: to keep a lift from "
+            f"coming up again, use {PREFERENCE_TOOL}. A recorded lift can't be swapped. A null "
+            "weight means the person picks it.",
+            inputSchema=SwapLiftInput.model_json_schema(),
+            annotations=types.ToolAnnotations(readOnlyHint=False, destructiveHint=False),
+        )
+    )
+    tools.append(
+        types.Tool(
+            name=PREFERENCE_TOOL,
+            title="Mark an exercise",
+            description="Save what the person thinks of an exercise, for this account only: "
+            "preferred, less preferred or banned. Call this when they say to ban an exercise, "
+            "stop or start planning it, or that they'd rather do it more or less. Banning one "
+            "also swaps it out of the current workout if it isn't recorded yet, and swapped says "
+            "what came in. On UNKNOWN_EXERCISE, pick the matching name from known_exercises, and "
+            "ask when two could match.",
+            inputSchema=PreferenceInput.model_json_schema(),
             annotations=types.ToolAnnotations(
                 readOnlyHint=False, destructiveHint=False, idempotentHint=True
             ),
@@ -706,6 +816,8 @@ def create_hosted_app(
             return await run_in_threadpool(_log_unplanned, owner, arguments)
         if name in {OPTIONS_TOOL, LINE_UP_TOOL}:
             return await run_in_threadpool(_plan_workout, owner, name, arguments)
+        if name in {SWAP_TOOL, PREFERENCE_TOOL}:
+            return await run_in_threadpool(_choose_lift, owner, name, arguments)
         if name == SAMPLE_TOOL and sample_enabled:
             if arguments.keys() != {"confirmed"} or arguments["confirmed"] is not True:
                 return _tool_error("CONFIRMATION_REQUIRED")
