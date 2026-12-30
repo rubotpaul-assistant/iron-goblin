@@ -77,7 +77,8 @@ available and need write permission. The card uses both: a tap on a lift swaps i
   short built-in list, then the less preferred ones.
 - **The built-in list:** it's in `gym_tracker/lift_choices.py`. A lift from it joins
   the account when someone swaps it in, with `active=0`, so Iron doesn't plan it
-  until it has been recorded or marked as preferred.
+  until it has been recorded or marked as preferred. One also steps in when every
+  lift the account had for a place is banned.
 - **Preferences:** `exercise_preferences` holds one mark per account and exercise:
   `preferred`, `less_preferred` or `banned`. No row means neither. Iron plans
   preferred lifts first and less preferred ones only when nothing else fits. It

@@ -63,14 +63,13 @@ _RANK = {Preference.PREFERRED: 0, None: 1, Preference.LESS_PREFERRED: 2}
 
 @dataclass(frozen=True)
 class LiftChoice:
-    """One lift that fits a place. A library lift has no ID until someone picks it."""
+    """One lift that fits a place. A library lift has no ID until it's put in a workout."""
 
     name: str
     equipment_type: str
-    unit: str | None
     exercise_id: int | None
     preference: Preference | None
-    # False for a library lift, which only comes up in a swap.
+    # False for a library lift that the person never recorded or preferred.
     planned: bool
 
     @property
@@ -92,8 +91,7 @@ def lift_choices(
     movement count as one lift. A workout can be kept out of its own history.
     """
     rows = connection.execute(
-        """SELECT e.id,e.canonical_name,e.equipment_type,e.default_unit,e.active,
-        p.preference,
+        """SELECT e.id,e.canonical_name,e.equipment_type,e.active,p.preference,
         COALESCE((SELECT MAX(ws.started_at) FROM workout_exercises wx
          JOIN workout_sessions ws ON ws.id=wx.workout_session_id
          WHERE wx.exercise_id=e.id AND ws.user_id=:owner AND wx.status<>'deleted'
@@ -132,10 +130,9 @@ def lift_choices(
         choice = LiftChoice(
             row["canonical_name"],
             row["equipment_type"],
-            row["default_unit"],
             row["id"],
             preference,
-            any(row["active"] for row in names),
+            preference is Preference.PREFERRED or any(row["active"] for row in names),
         )
         after = library.index(movement) + 1 if movement in library else len(library) + 1
         order = (0, latest) if choice.planned else (after, "")
@@ -153,7 +150,7 @@ def lift_choices(
     ranked += [
         (
             (_RANK[None], library.index(movement_key(name)) + 1, ""),
-            LiftChoice(name, equipment_type, None, None, None, False),
+            LiftChoice(name, equipment_type, None, None, False),
         )
         for name, equipment_type in LIBRARY[category, orientation]
         if movement_key(name) not in known
@@ -162,14 +159,70 @@ def lift_choices(
     return [choice for _, choice in ranked]
 
 
-def other_names(choices: Sequence[LiftChoice], current: str) -> tuple[str, ...]:
-    """Name every lift the current one can be swapped for, in the order swaps go round."""
+def planned_lift(
+    connection: sqlite3.Connection,
+    owner_id: int,
+    category: Category,
+    orientation: Orientation,
+    workout_id: int | None = None,
+) -> LiftChoice | None:
+    """Choose what Iron plans for a place, or None when the account has nothing for it.
+
+    A library lift steps in only when the person banned every lift they had there.
+    """
+    choices = lift_choices(connection, owner_id, category, orientation, workout_id)
+    planned = next((choice for choice in choices if choice.planned), None)
+    if planned is not None or not choices:
+        return planned
+    banned = connection.execute(
+        """SELECT 1 FROM exercise_preferences p JOIN exercises e ON e.id=p.exercise_id
+        WHERE p.owner_id=? AND p.preference='banned' AND e.category=? AND e.orientation=?""",
+        (owner_id, category.value, orientation.value),
+    ).fetchone()
+    return None if banned is None else choices[0]
+
+
+def usual_unit(connection: sqlite3.Connection, owner_id: int) -> str:
+    """Return the unit that most of an account's exercises use."""
+    row = connection.execute(
+        """SELECT default_unit FROM exercises WHERE owner_id=?
+        GROUP BY default_unit ORDER BY COUNT(*) DESC LIMIT 1""",
+        (owner_id,),
+    ).fetchone()
+    return "lb" if row is None else str(row["default_unit"])
+
+
+def add_library_lift(connection: sqlite3.Connection, owner_id: int, name: str) -> int:
+    """Give an account its own copy of a library lift, in the unit it mostly uses.
+
+    Iron doesn't plan the lift by itself until it's recorded or preferred.
+    """
+    lift = library_lift(name)
+    if lift is None:
+        raise ValueError(f"not a library lift: {name}")
+    category, orientation, known, equipment_type = lift
+    cursor = connection.execute(
+        """INSERT INTO exercises(
+        canonical_name,category,orientation,equipment_type,default_unit,active,owner_id)
+        VALUES(?,?,?,?,?,0,?)""",
+        (
+            known,
+            category.value,
+            orientation.value,
+            equipment_type,
+            usual_unit(connection, owner_id),
+            owner_id,
+        ),
+    )
+    return int(cursor.lastrowid or 0)
+
+
+def alternatives(choices: Sequence[LiftChoice], current: str) -> list[LiftChoice]:
+    """List what the current lift can be swapped for, in the order swaps go round."""
     movements = [choice.movement for choice in choices]
     key = movement_key(current)
     after = movements.index(key) + 1 if key in movements else 0
-    return tuple(
-        choice.name for choice in (*choices[after:], *choices[:after]) if choice.movement != key
-    )
+    return [choice for choice in (*choices[after:], *choices[:after]) if choice.movement != key]
 
 
 def library_lift(name: str) -> tuple[Category, Orientation, str, str] | None:
@@ -181,18 +234,22 @@ def library_lift(name: str) -> tuple[Category, Orientation, str, str] | None:
     return None
 
 
-def same_movement_ids(connection: sqlite3.Connection, owner_id: int, exercise_id: int) -> str:
+def same_movement_ids(
+    connection: sqlite3.Connection, owner_id: int, exercise_id: int, *, same_load: bool = True
+) -> str:
     """List, as JSON, the exercises that are this one under any of its names.
 
-    Their results share one history, so a weight carries over from one name to the other.
+    With same_load, only those whose weights compare, so one can carry over to the other.
+    A mark covers them all.
     """
     rows = connection.execute(
         """SELECT other.id,other.canonical_name,own.canonical_name AS name FROM exercises own
         JOIN exercises other ON other.category=own.category
-        AND other.orientation=own.orientation AND other.equipment_type=own.equipment_type
-        AND other.default_unit=own.default_unit
+        AND other.orientation=own.orientation AND (NOT ? OR
+         other.equipment_type=own.equipment_type COLLATE NOCASE
+         AND other.default_unit=own.default_unit)
         AND (other.owner_id IS NULL OR other.owner_id=?) WHERE own.id=?""",
-        (owner_id, exercise_id),
+        (same_load, owner_id, exercise_id),
     ).fetchall()
     return json.dumps(
         [

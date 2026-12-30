@@ -1467,6 +1467,9 @@ button {
 .swapped p:last-child {
   margin: 0;
 }
+.swapped .picks {
+  overflow: visible;
+}
 </style>
 </head>
 <body>
@@ -4905,6 +4908,8 @@ async function opening(work, act, data) {
 /** Answers the main button. `otherwise` is for when the goblin's service can't be reached from here. */
 async function startAct(root, work, data, tell, otherwise) {
   const act = actOf(data);
+  // The lift it would record is on its way out.
+  if (work.swap?.busy === 'swap') return;
   if (act.history) {
     work.history(tell, otherwise);
     return;
@@ -4947,20 +4952,28 @@ const swapButton = (i, { name }, value, html) =>
   `<button type="button" class="swap" data-swap="${i}" aria-label="${esc(`Swap ${name}, ${value}, for another lift`)}">${html}</button>`;
 
 /*
- * The last swap is `work.swap`: { lift, busy, words, out, mark }.
- * lift   the prescription it belongs to, so it goes away with its workout
- * out    the lift that went out: { exercise, preference }
- * mark   what was just pressed for it: 'less_preferred' or 'banned'
+ * The last swap is `work.swap`: { lift, busy, words, out, mark, missed }.
+ * lift    the prescription it belongs to, so it goes away with its workout
+ * busy    'swap' until the workout is drawn again, 'mark' while a mark is kept
+ * out     the lift that went out: { exercise, preference }
+ * mark    what was just pressed for it: 'less_preferred' or 'banned'
+ * missed  true when a mark got no yes
  */
-function swapHtml({ busy, words, out, mark }) {
+function swapHtml({ busy, words, out, mark, missed }) {
   if (busy === 'swap') return '';
   if (words) return `<p class="told">${esc(words)}</p>`;
-  const button = (to, label) => `<button type="button" data-mark="${to}">${label}</button>`;
+  const button = (to, label, more) => `<button type="button" data-mark="${to}" aria-label="${esc(more)}">${label}</button>`;
   const name = `<b>${esc(out.exercise)}</b>`;
-  if (mark) return `<div class="panel swapped"><p>Iron ${mark === 'banned' ? `won’t offer ${name} again` : `will offer ${name} less`}.</p><div class="picks">${button('undo', 'Undo')}</div></div>`;
-  const banned = out.preference === 'banned';
-  const buttons = banned ? '' : button('back', 'Put it back') + (out.preference === 'less_preferred' ? '' : button('less_preferred', 'Offer it less')) + button('banned', 'Never offer it');
-  return `<div class="panel swapped"><p>Swapped out ${name}.</p>${buttons ? `<div class="picks">${buttons}</div>` : ''}</div>`;
+  const panel = (said, buttons) =>
+    `<div class="panel swapped"><p>${said}${missed ? ' That may not have saved. Try again.' : ''}</p>${buttons ? `<div class="picks">${buttons}</div>` : ''}</div>`;
+  if (mark) return panel(`Iron ${mark === 'banned' ? `won’t offer ${name} again` : `will offer ${name} less`}.`, button('undo', 'Undo', 'Undo'));
+  if (out.preference === 'banned') return panel(`Swapped out ${name}.`, '');
+  return panel(
+    `Swapped out ${name}.`,
+    button('back', 'Put back', `Put ${out.exercise} back`) +
+      (out.preference === 'less_preferred' ? '' : button('less_preferred', 'Less often', `Less often: offer ${out.exercise} less`)) +
+      button('banned', 'Never', `Never offer ${out.exercise}`),
+  );
 }
 
 /** Answers the bubbles and draws what came of the last swap. `otherwise` hands words to the chat. */
@@ -4968,60 +4981,65 @@ function drawSwaps(root, work, data, otherwise) {
   const place = root.querySelector('[data-swapped]');
   if (!place) return;
   const swaps = swapsOf(data);
-  if (work.swap && !swaps.some((swap) => swap?.prescription_id === work.swap.lift)) work.swap = null;
-  const bubble = (lift) => root.querySelector(`[data-swap="${swaps.findIndex((swap) => swap?.prescription_id === lift)}"]`);
+  const swapFor = (lift) => swaps.find((swap) => swap?.prescription_id === lift);
+  if (work.swap && !swapFor(work.swap.lift)) work.swap = null;
+  /** Looks the places up each time, because the card may be drawn again while an answer is on its way. */
   const settle = () => {
     const now = work.swap;
-    place.innerHTML = now ? swapHtml(now) : '';
-    for (const button of root.querySelectorAll('[data-swap]')) button.toggleAttribute('aria-busy', now?.busy === 'swap' && button === bubble(now.lift));
+    const shown = root.querySelector('[data-swapped]');
+    if (shown) shown.innerHTML = now ? swapHtml(now) : '';
+    const turning = now?.busy === 'swap' ? swaps.indexOf(swapFor(now.lift)) : -1;
+    for (const button of root.querySelectorAll('[data-swap]')) button.toggleAttribute('aria-busy', Number(button.dataset.swap) === turning);
   };
   settle();
 
   /** Swaps one lift, for the next one or for one by name, and draws the workout again. */
   const swap = async (swapped, exercise) => {
-    const before = work.swap;
     const now = { lift: swapped.prescription_id, busy: 'swap' };
     work.swap = now;
     settle();
+    /** Ends this swap with what to show for it, once the workout is drawn again. */
+    const end = (next) => {
+      if (work.swap !== now) return;
+      work.swap = next && { lift: now.lift, ...next };
+      settle();
+    };
+    const unsure = { words: 'No answer yet. Tap the lift again to check.' };
+    // The lift it expects is sent along, so a second tap never swaps twice.
     const asked = work.call(SWAP, {
       workout_id: swapped.workout_id,
       prescription_id: swapped.prescription_id,
       expected_exercise_id: swapped.exercise_id,
       ...(exercise ? { exercise } : {}),
     });
-    // The lift it expects is sent along, so a second tap never swaps twice.
-    if ((await Promise.race([asked, pause(PATIENCE)])) === 'silent' && work.swap === now) {
-      Object.assign(now, { busy: null, words: 'No answer yet. Tap the lift again to check.' });
-      settle();
-    }
-    const answer = await asked;
-    if (work.swap !== now) return;
-    if (answer.ok) {
+    if ((await Promise.race([asked, pause(PATIENCE)])) === 'silent') return end(unsure);
+    const { ok, refused, code, data: answer } = await asked;
+    if (ok) {
+      const drawn = await work.fresh();
       // Put back, there is nothing left to say about it.
-      work.swap = exercise ? null : { lift: now.lift, out: answer.data.replaced };
-      if (!(await work.fresh())) work.swap = { lift: now.lift, words: `${answer.data.exercise} is in. Ask for the card again to see it.` };
-    } else if (answer.code === 'WORKOUT_STATE_CONFLICT' || answer.code === 'WORKOUT_OR_PRESCRIPTION_NOT_FOUND') {
-      work.swap = { lift: now.lift, words: 'This workout changed since the card was drawn. Here’s how it stands.' };
-      if (!(await work.fresh())) work.swap = { lift: now.lift, words: 'This workout changed since the card was drawn. Ask for it again.' };
-    } else if (answer.code === 'NO_OTHER_LIFT') work.swap = { lift: now.lift, words: 'Nothing else fits there.' };
-    else {
-      work.swap = before?.out ? before : null;
-      otherwise(`I’d like to swap ${swapped.name} for another lift.`);
+      return end(!drawn ? { words: `${answer.exercise} is in. Ask for the card again to see it.` } : exercise ? null : { out: answer.replaced });
     }
-    // The bubbles were most likely drawn again meanwhile, and then this finds nothing to do.
-    settle();
+    if (!refused) return end(unsure);
+    if (code === 'WORKOUT_STATE_CONFLICT' || code === 'WORKOUT_OR_PRESCRIPTION_NOT_FOUND') {
+      const drawn = await work.fresh();
+      return end({ words: `This workout changed since the card was drawn. ${drawn ? 'Here’s how it stands.' : 'Ask for it again.'}` });
+    }
+    if (code === 'NO_OTHER_LIFT') return end({ words: 'Nothing else fits there.' });
+    end(null);
+    otherwise(exercise ? `I’d like to swap ${swapped.name} back to ${exercise}.` : `I’d like to swap ${swapped.name} for another lift.`);
   };
   /** Keeps what they think of the lift that went out, or takes it back. */
   const think = async (mark) => {
     const now = work.swap;
     now.busy = 'mark';
-    const { ok } = await Promise.race([work.call(MARK, { exercise: now.out.exercise, preference: mark ?? now.out.preference ?? 'none' }), pause(PATIENCE).then(() => ({ ok: false }))]);
-    now.busy = null;
+    const asked = work.call(MARK, { exercise: now.out.exercise, preference: mark ?? now.out.preference ?? 'none' });
+    const answer = await Promise.race([asked, pause(PATIENCE)]);
     if (work.swap !== now) return;
-    if (ok) now.mark = mark;
-    else now.words = 'That may not have saved. You can tell me in the chat instead.';
+    now.busy = null;
+    now.missed = !answer.ok;
+    if (answer.ok) now.mark = mark;
     settle();
-    place.querySelector('button')?.focus({ preventScroll: true });
+    root.querySelector('[data-swapped] button')?.focus({ preventScroll: true });
   };
   // While a form is open, its lift stays as it is.
   const formOpen = () => work.now?.step === 'getting' || work.now?.step === 'form';
@@ -5032,7 +5050,7 @@ function drawSwaps(root, work, data, otherwise) {
   place.onclick = ({ target }) => {
     const mark = target.closest('[data-mark]')?.dataset.mark;
     if (!mark || work.swap?.busy) return;
-    if (mark === 'back') void swap(swaps.find((other) => other?.prescription_id === work.swap.lift), work.swap.out.exercise);
+    if (mark === 'back') void swap(swapFor(work.swap.lift), work.swap.out.exercise);
     else void think(mark === 'undo' ? null : mark);
   };
 }

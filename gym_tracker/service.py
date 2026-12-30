@@ -27,10 +27,13 @@ from gym_tracker.domain import (
     progression_weight,
 )
 from gym_tracker.lift_choices import (
+    add_library_lift,
+    alternatives,
     lift_choices,
-    other_names,
+    planned_lift,
     preferences,
     same_movement_ids,
+    usual_unit,
 )
 from gym_tracker.pilot_account import EventDay
 
@@ -1728,12 +1731,13 @@ class GymService:
         )
         connection.execute(
             """UPDATE workout_exercises SET prescribed_weight=NULL
-            WHERE exercise_id=? AND status='prescribed' AND workout_session_id IN (
+            WHERE exercise_id IN (SELECT value FROM json_each(?)) AND status='prescribed'
+            AND workout_session_id IN (
                 SELECT id FROM workout_sessions WHERE user_id=? AND status IN ('active','planned')
             ) AND NOT EXISTS (
                 SELECT 1 FROM sets WHERE sets.workout_exercise_id=workout_exercises.id
             )""",
-            (row["exercise_id"], owner_id),
+            (same_movement_ids(connection, owner_id, row["exercise_id"]), owner_id),
         )
         connection.execute("UPDATE sync_state SET pending=1 WHERE singleton=1")
         return {
@@ -2161,7 +2165,7 @@ class GymService:
                 weight, _ = self._prior_prescription(
                     connection, owner_id, row["exercise_id"], workout_id
                 )
-            alternatives: tuple[str, ...] = ()
+            others: tuple[str, ...] = ()
             if row["status"] == "prescribed":
                 choices = lift_choices(
                     connection,
@@ -2170,7 +2174,9 @@ class GymService:
                     Orientation(row["orientation"]),
                     workout_id,
                 )
-                alternatives = other_names(choices, row["canonical_name"])
+                others = tuple(
+                    choice.name for choice in alternatives(choices, row["canonical_name"])
+                )
             lifts.append(
                 WorkoutLift(
                     row["canonical_name"],
@@ -2180,7 +2186,7 @@ class GymService:
                     workout_id=workout_id,
                     prescription_id=row["id"],
                     exercise_id=row["exercise_id"],
-                    alternatives=alternatives,
+                    alternatives=others,
                 )
             )
         return tuple(lifts)
@@ -2198,20 +2204,36 @@ class GymService:
         """
         lifts = []
         for category in Category:
-            choices = lift_choices(connection, owner_id, category, orientation, workout_id)
-            choice = next((choice for choice in choices if choice.planned), None)
-            if choice is None or choice.exercise_id is None:
+            choice = planned_lift(connection, owner_id, category, orientation, workout_id)
+            if choice is None:
                 continue
-            lifts.append(
-                WorkoutLift(
-                    choice.name,
-                    "prescribed",
-                    self.next_weight(connection, owner_id, choice.exercise_id, workout_id),
-                    choice.unit or "lb",
-                    exercise_id=choice.exercise_id,
-                )
-            )
+            exercise_id = choice.exercise_id
+            if exercise_id is None and workout_id is not None:
+                exercise_id = add_library_lift(connection, owner_id, choice.name)
+            lifts.append(self._planned(connection, owner_id, choice.name, exercise_id, workout_id))
         return tuple(lifts)
+
+    def _planned(
+        self,
+        connection: sqlite3.Connection,
+        owner_id: int,
+        name: str,
+        exercise_id: int | None,
+        workout_id: int | None,
+    ) -> WorkoutLift:
+        """Describe a lift to do. One without an ID isn't the account's yet."""
+        if exercise_id is None:
+            return WorkoutLift(name, "prescribed", None, usual_unit(connection, owner_id))
+        exercise = connection.execute(
+            "SELECT default_unit FROM exercises WHERE id=?", (exercise_id,)
+        ).fetchone()
+        return WorkoutLift(
+            name,
+            "prescribed",
+            self.next_weight(connection, owner_id, exercise_id, workout_id),
+            exercise["default_unit"],
+            exercise_id=exercise_id,
+        )
 
     def _prescribe(
         self,

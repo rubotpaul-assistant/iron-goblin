@@ -7,12 +7,13 @@ from contextlib import suppress
 from typing import Any
 
 from gym_tracker.domain import Category, Orientation, movement_key
-from gym_tracker.history_import import ExerciseClass, add_exercise
 from gym_tracker.lift_choices import (
+    LiftChoice,
     Preference,
+    add_library_lift,
+    alternatives,
     library_lift,
     lift_choices,
-    other_names,
     same_movement_ids,
 )
 from gym_tracker.service import (
@@ -20,7 +21,6 @@ from gym_tracker.service import (
     GymService,
     WorkoutRecordNotFound,
     WorkoutStateConflict,
-    mark_done,
 )
 from gym_tracker.unplanned_workout import (
     BODYWEIGHT,
@@ -85,7 +85,7 @@ def set_preference(
     with service.database.connect() as connection:
         connection.execute("BEGIN IMMEDIATE")
         exercise_id, name = _resolve(connection, owner_id, exercise)
-        movement = same_movement_ids(connection, owner_id, exercise_id)
+        movement = same_movement_ids(connection, owner_id, exercise_id, same_load=False)
         # Different names for one movement share a mark.
         connection.execute(
             """DELETE FROM exercise_preferences WHERE owner_id=?
@@ -98,9 +98,7 @@ def set_preference(
                 (owner_id, exercise_id, preference.value),
             )
         swapped = None
-        if preference is Preference.PREFERRED:
-            mark_done(connection, exercise_id)
-        elif preference is Preference.BANNED:
+        if preference is Preference.BANNED:
             row = connection.execute(
                 """SELECT wx.id,wx.workout_session_id,wx.exercise_id,wx.unit,e.canonical_name,
                 e.category,e.orientation FROM workout_exercises wx
@@ -133,11 +131,12 @@ def _swap(
     place = Category(row["category"]), Orientation(row["orientation"])
     workout_id = row["workout_session_id"]
     choices = lift_choices(connection, owner_id, *place, workout_id)
-    others = other_names(choices, row["canonical_name"])
-    if wanted is None and not others:
-        raise NoOtherLift(f"nothing else fits the place of {row['canonical_name']}")
+    others = alternatives(choices, row["canonical_name"])
     if wanted is None:
-        exercise_id, name = _resolve(connection, owner_id, others[0], row["unit"])
+        if not others:
+            raise NoOtherLift(f"nothing else fits the place of {row['canonical_name']}")
+        name = others[0].name
+        exercise_id = others[0].exercise_id or add_library_lift(connection, owner_id, name)
     else:
         exercise_id, name = _named(connection, owner_id, wanted, place, others, row)
     exercise = connection.execute(
@@ -154,7 +153,10 @@ def _swap(
     mark = connection.execute(
         """SELECT preference FROM exercise_preferences WHERE owner_id=?
         AND exercise_id IN (SELECT value FROM json_each(?))""",
-        (owner_id, same_movement_ids(connection, owner_id, row["exercise_id"])),
+        (
+            owner_id,
+            same_movement_ids(connection, owner_id, row["exercise_id"], same_load=False),
+        ),
     ).fetchone()
     return {
         "ok": True,
@@ -176,14 +178,14 @@ def _named(
     owner_id: int,
     wanted: str,
     place: tuple[Category, Orientation],
-    others: tuple[str, ...],
+    others: list[LiftChoice],
     row: sqlite3.Row,
 ) -> tuple[int, str]:
     """Resolve the lift the person asked for, if it fits the place."""
     try:
-        exercise_id, name = _resolve(connection, owner_id, wanted, row["unit"])
+        exercise_id, name = _resolve(connection, owner_id, wanted)
     except UnknownExercise as error:
-        raise UnknownExercise(wanted, others) from error
+        raise UnknownExercise(wanted, tuple(other.name for other in others)) from error
     if exercise_id == row["exercise_id"]:
         raise GymError(f"{name} is already in the workout")
     found = connection.execute(
@@ -192,19 +194,14 @@ def _named(
     if (found["category"], found["orientation"]) != place:
         category, orientation = place
         raise GymError(f"{name} isn't a {orientation.value} {category.value} lift")
-    allowed = {movement_key(other) for other in (*others, row["canonical_name"])}
-    if movement_key(name) not in allowed:
+    movements = {other.movement for other in others} | {movement_key(row["canonical_name"])}
+    if movement_key(name) not in movements:
         raise UnavailableLift(f"{name} is banned, or its equipment is unavailable")
     return exercise_id, name
 
 
-def _resolve(
-    connection: sqlite3.Connection, owner_id: int, name: str, unit: str = "lb"
-) -> tuple[int, str]:
-    """Find an exercise by any of its names, and add a library lift to the account if needed.
-
-    The added lift stays out of planned workouts until it's recorded.
-    """
+def _resolve(connection: sqlite3.Connection, owner_id: int, name: str) -> tuple[int, str]:
+    """Find an exercise by any of its names, and add a library lift to the account if needed."""
     catalog = exercise_catalog(connection, owner_id)
     known = find_exercise(catalog, name)
     if known is not None and known.exercise_id is not None:
@@ -213,13 +210,4 @@ def _resolve(
     if lift is None:
         names = sorted({exercise.name for _, exercise in catalog}, key=str.casefold)
         raise UnknownExercise(name, tuple(names))
-    category, orientation, library_name, equipment_type = lift
-    exercise_id, stored_name = add_exercise(
-        connection,
-        owner_id,
-        library_name,
-        ExerciseClass(category, orientation, equipment_type),
-        unit,
-    )
-    connection.execute("UPDATE exercises SET active=0 WHERE id=?", (exercise_id,))
-    return exercise_id, stored_name
+    return add_library_lift(connection, owner_id, lift[2]), lift[2]

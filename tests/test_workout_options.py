@@ -26,7 +26,8 @@ from gym_tracker.hosted import (
     HostedAuthorizer,
     create_hosted_app,
 )
-from gym_tracker.lift_swaps import swap_lift
+from gym_tracker.lift_choices import Preference
+from gym_tracker.lift_swaps import set_preference, swap_lift
 from gym_tracker.service import GymService
 from gym_tracker.tracer_mcp import ACTIVE_TOOL, HISTORY_TOOL, RECORD_TOOL
 
@@ -635,3 +636,69 @@ def test_a_bodyweight_swap_needs_no_weight(service: GymService) -> None:
     away = swap_lift(service, owner_id, *ids, lift["exercise_id"], "Squat")
     back = swap_lift(service, owner_id, *ids, away["exercise_id"], "Bodyweight Squat")
     assert (back["exercise"], back["weight"]) == ("Air Squat", 0)
+
+
+@pytest.mark.anyio
+async def test_a_built_in_lift_steps_in_when_every_lift_for_a_place_is_banned(
+    service: GymService, connect: Callable[[str], Any]
+) -> None:
+    with service.database.connect() as connection:
+        connection.execute("UPDATE exercises SET default_unit='kg'")
+    async with connect("writer") as session:
+        await _mark(session, "Pulldown", "banned")
+        planned = (await _call(session, OPTIONS_TOOL))["options"][1]["lifts"][1]
+        assert (planned["exercise"], planned["unit"]) == ("Neutral-Grip Lat Pulldown", "kg")
+        assert service.search_exercises("Neutral")["matches"] == []
+        plan = await _call(session, LINE_UP_TOOL)
+        assert _names(plan["current"]["lifts"]) == ["Dip", "Neutral-Grip Lat Pulldown", "Squat"]
+        assert plan["current"]["lifts"][1]["unit"] == "kg"
+
+
+@pytest.mark.anyio
+async def test_a_mark_covers_every_name_and_leaves_nothing_behind(
+    service: GymService, connect: Callable[[str], Any]
+) -> None:
+    _add_vertical(service, Category.PULL, "Reverse-Grip Lat Pulldown")
+    service.add_exercise(
+        "Underhand-Grip Lat Pulldown",
+        Category.PULL,
+        Orientation.VERTICAL,
+        "cable",
+        owner_id=_owner(service),
+    )
+    async with connect("writer") as session:
+        await _mark(session, "Reverse-Grip Lat Pulldown", "preferred")
+        plan = await _call(session, LINE_UP_TOOL)
+        assert plan["current"]["lifts"][1]["exercise"] == "Reverse-Grip Lat Pulldown"
+        # The other name is on other equipment, but it's the same lift.
+        banned = await _mark(session, "Underhand-Grip Lat Pulldown", "banned")
+        assert banned["swapped"]["exercise"] == "Pulldown"
+        assert len((await _call(session, OPTIONS_TOOL))["preferences"]) == 1
+        await _mark(session, "Reverse-Grip Lat Pulldown", "none")
+
+        # Iron plans a built-in lift while it's preferred, and stops when the mark goes.
+        for mark, lift in (("preferred", "Leg Press"), ("none", "Squat")):
+            await _mark(session, "leg press", mark)
+            await _call(session, LINE_UP_TOOL, {"orientation": "horizontal"})
+            plan = await _call(session, LINE_UP_TOOL, {"orientation": "vertical"})
+            assert plan["current"]["lifts"][2]["exercise"] == lift
+
+
+def test_deleting_a_result_clears_its_weight_from_the_other_name(service: GymService) -> None:
+    owner_id = _owner(service)
+    _add_vertical(service, Category.LEGS, "Air Squat", "Bodyweight Squat")
+    set_preference(service, owner_id, "Air Squat", Preference.PREFERRED)
+    done = service.line_up_workout(owner_id, Orientation.VERTICAL, now=TUESDAY)["current"]
+    service.log_exercise("Air Squat", Decimal(60), (5, 5, 5), final_rir=0, owner_id=owner_id)
+    set_preference(service, owner_id, "Bodyweight Squat", Preference.PREFERRED)
+    after = service.line_up_workout(
+        owner_id, Orientation.VERTICAL, finish_current=True, now=TUESDAY
+    )
+    assert after["current"]["lifts"][2]["weight"] == 60
+    target = service.preview_exercise_deletion(
+        owner_id, done["workout_id"], done["lifts"][2]["prescription_id"]
+    )
+    with service.database.connect() as connection:
+        service.delete_performed_exercise(connection, owner_id, target)
+    lift = service.workout_options(owner_id)["current"]["lifts"][2]
+    assert (lift["exercise"], lift["weight"]) == ("Bodyweight Squat", None)
