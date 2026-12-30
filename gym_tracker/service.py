@@ -176,7 +176,7 @@ class _ActiveWorkout:
 
     @property
     def state(self) -> str:
-        if self.untouched:
+        if self.recorded == 0:
             return "lined_up"
         return "finished" if self.recorded == self.lifts else "in_progress"
 
@@ -821,21 +821,26 @@ class GymService:
         with self.database.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             active = self._active_workout(connection, owner_id)
-            if active is not None and active.untouched:
-                if active.source == "scheduled" and orientation in {None, active.orientation}:
+            if active is not None:
+                if (
+                    active.state == "lined_up"
+                    and active.source == "scheduled"
+                    and orientation in {None, active.orientation}
+                ):
                     return self._workout_options(connection, owner_id)
-                self._discard_untouched_workout(connection, active.workout_id)
-            elif active is not None:
                 if active.state == "in_progress" and not finish_current:
                     raise WorkoutInProgress(active.orientation, active.recorded, active.lifts)
-                self._close_workout(connection, active, lined_up_at)
+                if active.untouched:
+                    self._discard_untouched_workout(connection, active.workout_id)
+                else:
+                    self._close_workout(connection, active, lined_up_at)
             chosen = orientation or self._next_orientation(connection, owner_id)
             cursor = connection.execute(
                 """INSERT INTO workout_sessions(
                 started_at,local_date,source,orientation,status,user_id
                 ) VALUES(?,?,'scheduled',?,'active',?)""",
                 (
-                    lined_up_at.isoformat(),
+                    lined_up_at.astimezone(PACIFIC).isoformat(),
                     self._free_scheduled_day(connection, owner_id, lined_up_at.date()),
                     chosen.value,
                     owner_id,
@@ -1097,7 +1102,8 @@ class GymService:
         if result.unit != prescription["unit"]:
             raise GymError("weight unit must match the prescription")
         recorded_at = now or datetime.now(tz=time_zone)
-        started_at = recorded_at.astimezone(time_zone).isoformat()
+        # Start times are compared as text, so every workout stores them in one zone.
+        started_at = recorded_at.astimezone(PACIFIC).isoformat()
         performed = self._strength_event(recorded_at, time_zone)
         payload = self._store_strength_result(
             connection,
@@ -2061,7 +2067,7 @@ class GymService:
 
     def _workout_options(self, connection: sqlite3.Connection, owner_id: int) -> dict[str, Any]:
         active = self._active_workout(connection, owner_id)
-        lined_up = active if active is not None and active.untouched else None
+        lined_up = active if active is not None and active.state == "lined_up" else None
         current: dict[str, Any] | None = None
         stored: tuple[WorkoutLift, ...] = ()
         if active is not None:
@@ -2071,7 +2077,12 @@ class GymService:
                 "orientation": active.orientation,
                 "state": active.state,
                 "lifts": [
-                    self._target(connection, owner_id, lift)
+                    # A recorded lift has the weight of its last set, and no target.
+                    (
+                        {"exercise": lift.name, "weight": lift.weight, "unit": lift.unit}
+                        if lift.status == "completed"
+                        else self._target(connection, owner_id, lift)
+                    )
                     | {
                         "status": lift.status,
                         "prescription_id": lift.prescription_id,

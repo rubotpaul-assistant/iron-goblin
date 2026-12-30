@@ -30,10 +30,11 @@ from gym_tracker.tracer_mcp import ACTIVE_TOOL, HISTORY_TOOL, RECORD_TOOL
 ORIGIN = "https://mcp.example.test"
 ENDPOINT = f"{ORIGIN}/workshop/iron-goblin/mcp"
 ACCOUNT = "e1983ba3-3de2-4822-ba81-a63c5ec74ec0"
+EASTERN = "72d39b1f-5aaa-4470-a674-99a18f194b5c"
 TOKENS = {
     "writer": (ACCOUNT, ["workouts:read", "workouts:write"]),
     "reader": (ACCOUNT, ["workouts:read"]),
-    "stranger": ("72d39b1f-5aaa-4470-a674-99a18f194b5c", ["workouts:read", "workouts:write"]),
+    "eastern": (EASTERN, ["workouts:read", "workouts:write"]),
 }
 # Tuesday evening, December 29, in the account's time zone, and already Wednesday in UTC.
 TUESDAY = datetime(2026, 12, 30, 4, tzinfo=UTC)
@@ -94,7 +95,7 @@ def service(tmp_path: Path) -> GymService:
 def connect(service: GymService, clock: Clock) -> Callable[[str], Any]:
     def authority(request: httpx.Request) -> httpx.Response:
         account, scopes = TOKENS[request.headers["Authorization"].removeprefix("Bearer ")]
-        zone = "America/Los_Angeles"
+        zone = "America/New_York" if account == EASTERN else "America/Los_Angeles"
         return httpx.Response(
             200, json={"account_id": account, "time_zone": zone, "scopes": scopes}
         )
@@ -228,6 +229,8 @@ async def test_one_option_is_lined_up_on_tuesday_and_done_on_thursday(
         # The option not done left nothing behind, and it's the next one in the cycle.
         after = await _call(session, OPTIONS_TOOL)
         assert (after["current"]["state"], after["next_in_cycle"]) == ("finished", "horizontal")
+        done = after["current"]["lifts"][0]
+        assert (done["status"], done["weight"], "reps" in done) == ("completed", 60, False)
         assert _weights(after["options"][1]) == [65, 65, 65]
     assert _sessions(service) == [("vertical", "active", "2026-12-29")]
 
@@ -368,7 +371,7 @@ async def test_access_input_and_storage_problems_are_plain_errors(
 ) -> None:
     async with connect("reader") as session:
         assert await _refusal(session, LINE_UP_TOOL, {}) == {"code": "INSUFFICIENT_SCOPE"}
-    async with connect("stranger") as session:
+    async with connect("eastern") as session:
         plan = await _call(session, OPTIONS_TOOL)
         assert [option["lifts"] for option in plan["options"]] == [[], []]
     async with connect("writer") as session:
@@ -382,7 +385,23 @@ async def test_access_input_and_storage_problems_are_plain_errors(
     assert _sessions(service) == []
 
 
-def test_a_workout_whose_results_were_deleted_closes_as_skipped(service: GymService) -> None:
+@pytest.mark.anyio
+async def test_results_stay_in_order_in_another_time_zone(
+    service: GymService, connect: Callable[[str], Any], clock: Clock
+) -> None:
+    with service.database.connect() as connection:
+        connection.execute("UPDATE users SET slug=? WHERE id=?", (f"pilot-{EASTERN}", 3))
+    async with connect("eastern") as session:
+        await _record(session, (await _call(session, LINE_UP_TOOL))["current"], "60")
+        clock.now += timedelta(hours=2)
+        sets = [{"reps": 5, "weight": "90"}] * 3
+        dips = {"name": "Dip", "unit": "lb", "reps_left": 1, "sets": sets}
+        await _call(session, UNPLANNED_TOOL, {"idempotency_key": "k", "exercises": [dips]})
+        after = await _call(session, OPTIONS_TOOL)
+        assert after["options"][1]["lifts"][0]["weight"] == 95
+
+
+def test_a_workout_whose_only_result_was_deleted_can_be_switched(service: GymService) -> None:
     owner_id = _owner(service)
     current = service.line_up_workout(owner_id, now=TUESDAY)["current"]
     service.log_exercise("Dip", Decimal(60), (5, 5, 5), final_rir=1, owner_id=owner_id)
@@ -390,6 +409,8 @@ def test_a_workout_whose_results_were_deleted_closes_as_skipped(service: GymServ
     target = service.preview_exercise_deletion(owner_id, current["workout_id"], lift)
     with service.database.connect() as connection:
         service.delete_performed_exercise(connection, owner_id, target)
-    later = TUESDAY + timedelta(days=1)
-    service.line_up_workout(owner_id, finish_current=True, now=later)
+    plan = service.workout_options(owner_id)
+    assert (plan["current"]["state"], plan["next_in_cycle"]) == ("lined_up", "vertical")
+    # Its deletion is on record, so the workout is closed and not removed.
+    service.line_up_workout(owner_id, Orientation.HORIZONTAL, now=TUESDAY)
     assert [status for _, status, _ in _sessions(service)] == ["skipped", "active"]
